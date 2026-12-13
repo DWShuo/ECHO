@@ -10,20 +10,33 @@ You need Docker with Compose v2 or later and a GitLab instance for your mirrors.
 
 ### Deployment settings
 
-By default, ECHO is available only on the Docker host at [http://127.0.0.1:4321](http://127.0.0.1:4321). You can skip the `.env` file if the defaults work for you. To change a setting, add it to `.env` beside `docker-compose.yaml`. Use [`.env.example`](.env.example) as a template.
+Docker Compose publishes port `4321` on all IPv4 interfaces by default. **Restrict access before starting ECHO.** The first person to complete setup gets administrator access.
+
+To override the defaults, copy [`.env.example`](.env.example) to `.env` beside `docker-compose.yaml`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `ECHO_IMAGE` | `ghcr.io/dwshuo/echo:latest` | Image to run, including the registry path and tag |
 | `ECHO_DATA_DIR` | `./data/compose` | Persistent host directory mounted at `/data` |
-| `ECHO_BIND` | `127.0.0.1` | Host address to listen on |
+| `ECHO_BIND` | `0.0.0.0` | Use `127.0.0.1` for host-only access. |
 | `ECHO_PORT` | `4321` | Port to open on the Docker host |
-| `ECHO_ORIGIN` | `http://127.0.0.1` with the published port | Exact browser origin, including scheme and any nonstandard port |
-| `ECHO_HTTP_GITLAB` | Empty | Allow HTTP for this specific GitLab URL on a trusted network |
+| `ECHO_ORIGIN` | `http://127.0.0.1` with the published port | URL you use to open ECHO in your browser, including scheme and any nonstandard port, without a path |
+| `ECHO_HTTP_GITLAB` | Empty | Base URL of your self-hosted GitLab instance if it uses HTTP, e.g. `http://192.168.1.20`. Leave empty for HTTPS. |
 
-For direct LAN access, set `ECHO_BIND=0.0.0.0`, choose the host port, and set `ECHO_ORIGIN` to the actual browser URL. HTTP origins must use loopback or a private IPv4 address. Restrict inbound access to trusted clients. For HTTPS, set the external origin and preserve Host, Origin and Authorization through the reverse proxy.
+**Opening ECHO from another device** requires setting `ECHO_ORIGIN` to the exact URL you open in your browser. By default, ECHO accepts only local hostnames even though Docker publishes the port on all interfaces. For example, if your Docker host is `192.168.1.10`, add this to `.env` before starting ECHO and open that URL from your LAN.
 
-Use HTTPS for GitLab when possible. HTTP exposes credentials and repository traffic in transit. If your GitLab server requires HTTP, set `ECHO_HTTP_GITLAB` to its base URL and enter the same URL in Destination. This is independent of the Docker registry transport. Enter the GitLab token through the UI.
+```dotenv
+ECHO_ORIGIN=http://192.168.1.10:4321
+```
+
+HTTP origins must use loopback or a private IPv4 address. For HTTPS, set `ECHO_ORIGIN` to ECHO’s external HTTPS URL and preserve Host, Origin and Authorization through the reverse proxy.
+
+**Where to enter your self-hosted GitLab URL**
+
+- **HTTPS (recommended)** — Leave `ECHO_HTTP_GITLAB` empty. In ECHO, open **Destination → GitLab instance URL**, enter the base URL (for example, `https://gitlab.example.com`), enter your token and select **Connect GitLab**.
+- **HTTP only** — On a trusted network, set `ECHO_HTTP_GITLAB=http://192.168.1.20` in `.env` using your GitLab server’s address. Enter the same base URL in **Destination**. HTTP exposes credentials and repository traffic in transit.
+
+Omit the repository path (such as `/root/echo.git`) in both cases. See [Connect GitLab](#connect-gitlab) for token permissions.
 
 ### Option 1 — Use the public GHCR image (default)
 
@@ -76,7 +89,7 @@ If you maintain a fork, the workflow uses your repository’s lowercase GHCR pat
 
 ## First sign-in
 
-Open [ECHO on localhost](http://127.0.0.1:4321) from the Docker host. If Docker runs on another machine, configure [LAN access](#deployment-settings) or open an SSH tunnel from your workstation with `ssh -L 4321:127.0.0.1:4321 user@server`.
+If you set `ECHO_ORIGIN`, open that URL. Otherwise, open [ECHO on localhost](http://127.0.0.1:4321) from the Docker host. If Docker runs on another machine, configure [LAN access](#deployment-settings) or open an SSH tunnel from your workstation with `ssh -L 4321:127.0.0.1:4321 user@server`.
 
 **Keep access restricted until you set the admin password.** The first person to complete setup gets administrator access. Enter your new password twice and select **Create password**. If ECHO already has a password, sign in with it. See [password changes and recovery](#change-or-recover-the-admin-password) for help.
 

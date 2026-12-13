@@ -9,6 +9,6 @@ services:
       ECHO_ORIGIN: "${ECHO_ORIGIN:-http://127.0.0.1:${ECHO_PORT:-4321}}"
       ECHO_HTTP_GITLAB: "${ECHO_HTTP_GITLAB:-}"
     ports:
-      - "${ECHO_BIND:-127.0.0.1}:${ECHO_PORT:-4321}:4321"
+      - "${ECHO_BIND:-0.0.0.0}:${ECHO_PORT:-4321}:4321"
     volumes:
       - "${ECHO_DATA_DIR:-./data/compose}:/data"
