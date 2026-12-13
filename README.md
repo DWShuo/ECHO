@@ -2,6 +2,8 @@
 
 ECHO mirrors public Git repositories from GitHub, GitLab.com, Forgejo, and other HTTP(S) Git hosts into your own GitLab instance. Start a sync from the web console or CLI to copy branches and tags on demand. The console shows sync history and lets you retry failed syncs.
 
+![ECHO dashboard showing six demo mirrors, their 24-hour sync history, and a successful GitHub-to-GitLab sync](docs/echo-dashboard.png)
+
 ## Install with Docker Compose
 
 You need Docker with Compose v2 or later and a GitLab instance for your mirrors. Save [docker-compose.yaml](docker-compose.yaml) in a directory on your Docker host. Run the Compose commands below from that directory.
