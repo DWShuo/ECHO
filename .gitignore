@@ -1,0 +1,9 @@
+config.json
+data/
+.env
+.env.*
+!.env.example
+*.env
+docker-compose.override.*
+compose.override.*
+.DS_Store

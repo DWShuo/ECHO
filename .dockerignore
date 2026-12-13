@@ -1,0 +1,14 @@
+**
+!server.ts
+!src/
+!src/*.ts
+!web/
+!web/*.js
+!web/*.css
+!web/*.html
+!web/*.png
+!LICENSE
+!docker-entrypoint.sh
+!cli.ts
+!tests/
+!tests/*.ts

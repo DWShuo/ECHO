@@ -1,0 +1,547 @@
+const app = document.querySelector('#app');
+const notice = document.querySelector('#notice');
+const dialog = document.querySelector('#confirm');
+const stages = ['Fetch source', 'Find GitLab project', 'Push branches and tags'];
+const states = { queued: 'Queued', syncing: 'Syncing', synced: 'Synced', failed: 'Failed', pending: 'Ready' };
+const filters = {
+  mirrors: { search: '', source: '', status: '' },
+  detail: { search: '' },
+  activity: { search: '', status: '' },
+};
+let snapshot = { destination: null, mirrors: [] };
+let runs = [];
+let moreRuns = false;
+let offset = 0;
+let selectedRun = null;
+let pending = false;
+let loadVersion = 0;
+let lastRefresh = 0;
+let noticeTimer;
+
+const e = (value = '') => String(value ?? '').replace(/[&<>"']/g, (character) => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+})[character]);
+const active = (item) => item?.status === 'queued' || item?.status === 'syncing';
+const time = (value) => value ? new Date(value).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '—';
+const fullTime = (value) => new Date(value).toLocaleString();
+const repoName = (url) => new URL(url).pathname.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
+const hostname = (url) => new URL(url).host;
+const provider = (url) => ({ 'github.com': 'GitHub', 'gitlab.com': 'GitLab.com', 'codeberg.org': 'Forgejo · Codeberg' })[hostname(url)] ?? hostname(url);
+const stamp = (value) => value ? `<time datetime="${e(value)}" title="${e(fullTime(value))}">${e(time(value))}</time>` : '—';
+
+function route() {
+  const [view, raw] = location.hash.slice(1).split('/');
+  return { view: ['mirrors', 'detail', 'add', 'edit', 'activity', 'destination', 'help', 'admin'].includes(view) ? view : 'mirrors', id: Number(raw) };
+}
+
+function flash(message, error = false) {
+  clearTimeout(noticeTimer);
+  notice.hidden = false;
+  notice.classList.toggle('error', error);
+  notice.textContent = message;
+  noticeTimer = setTimeout(() => { notice.hidden = true; }, error ? 10_000 : 4200);
+}
+
+async function api(path, method = 'GET', data) {
+  const response = await fetch(`/api${path}`, {
+    method,
+    ...(data === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }),
+  });
+  const payload = await response.json();
+  if (response.status === 401 && typeof payload.setup === 'boolean') {
+    showAccess(payload.setup);
+    throw new Error('Sign in to continue.');
+  }
+  if (!response.ok) throw new Error(payload.error ?? 'Request failed.');
+  return payload;
+}
+
+function pill(status) {
+  const level = states[status] ? status : 'pending';
+  return `<span class="status ${level}">${states[level]}</span>`;
+}
+
+function linkToProject(project) {
+  if (!snapshot.destination) return '';
+  return `${snapshot.destination.url}/${project.split('/').map(encodeURIComponent).join('/')}`;
+}
+
+function button(label, action, { primary = false, disabled = false, id } = {}) {
+  return `<button ${primary ? 'class="primary"' : ''} data-action="${action}" ${id === undefined ? '' : `data-id="${id}"`} ${disabled ? 'disabled' : ''}>${e(label)}</button>`;
+}
+
+function search(placeholder, value) {
+  return `<input type="search" data-filter="search" aria-label="${placeholder}" placeholder="${placeholder}" value="${e(value)}">`;
+}
+
+function selectFilter(name, label, items, value) {
+  return `<select aria-label="${label}" data-filter="${name}">
+    ${items.map(([key, text]) => `<option value="${e(key)}" ${key === value ? 'selected' : ''}>${e(text)}</option>`).join('')}
+  </select>`;
+}
+
+let selectedMirror = null;
+const tape = '<i class="art tape" aria-hidden="true"></i>';
+const serial = id => 'D-' + String(id).padStart(3, '0');
+const cartridge = (id, large = false) => id
+  ? `<i class="art custom ${large ? 'big' : 'cart'}" data-id="${serial(id)}" title="${serial(id)}" aria-hidden="true"></i>` : tape;
+const sourceName = m => `<span title="${e(m.source)}"><span class="gold">${e(provider(m.source))}</span> ${e(repoName(m.source))}</span>`;
+function header(title, actions = '', subtitle = '') {
+  return `<div class="title page-head"><h1>${title}</h1>${subtitle ? `<span class="caps">${subtitle}</span>` : ''}<div class="end">${actions}</div></div>`;
+}
+function keys(items) {
+  return '<footer>' + items.map(([label, target, id, disabled], i) => {
+    const text = `<kbd>F${i+1}</kbd>${e(label)}`;
+    if (target.startsWith('#') && !disabled) return `<a href="${target}">${text}</a>`;
+    return `<button data-action="${target}" data-id="${id ?? ''}" ${disabled ? 'disabled' : ''}>${text}</button>`;
+  }).join('') + '</footer>';
+}
+const commands = [['Add mirror','#add'],['Sync all','sync-all'],['Activity','#activity'],['Destination','#destination'],['Help','#help']];
+function timeline(m) {
+  const marks = m.history.map(run => {
+    const x = 2 + 96 * Math.min(1, Math.max(0, 1 - (snapshot.now - Date.parse(run.started_at)) / 86400000));
+    const title = `<title>${e(fullTime(run.started_at))} · ${states[run.status]}</title>`;
+    return run.status === 'failed'
+      ? `<text x="${x}%" y="16" text-anchor="middle" fill="#ff7241" font-size="23">${title}×</text>`
+      : `<rect x="${x}%" y="5" width="10" height="10" transform="translate(-5)" fill="${active(run) ? '#ffb329' : '#a5df99'}">${title}</rect>`;
+  });
+  return `<div class="rail"><svg width="100%" height="20" role="img" aria-label="${marks.length} recent runs">${marks.join('')}</svg></div>`;
+}
+function syncButton(m, compact = false) {
+  const label = active(m) ? states[m.status] : m.status === 'failed' ? (compact ? 'Retry' : 'Retry sync') : (compact ? 'Sync' : 'Sync now');
+  return button(compact ? '[ '+label+' ]' : label, 'sync', { id:m.id, primary:!compact, disabled:active(m) });
+}
+function summary(m) {
+  const log = m.started_at ? `${stamp(m.started_at)} Sync started<br>
+    ${e(m.stage || states[m.status])}<br>
+    ${m.finished_at ? stamp(m.finished_at) : ''} <span class="${m.error ? 'red' : active(m) ? 'gold' : 'green'}">${e(m.error || (active(m) ? states[m.status] : 'Branches and tags synced.'))}</span>` : 'Ready for the first sync.';
+  return `<section class="summary panel"><div><a class="flex" href="#detail/${m.id}">
+    ${cartridge(m.id,true)}<div class="ident"><div class="flex"><span class="gold">${e(provider(m.source))}</span><span class="end">${pill(m.status)}</span></div>
+    <div class="name">${e(repoName(m.source))}</div>→ ${e(m.project)}</div></a></div>
+    <div class="log">${log}</div>${syncButton(m)}</section>`;
+}
+function mirrorsView() {
+  if (!snapshot.mirrors.length) return `<section class="center panel"><h2>Mirrors / 00</h2>
+    <div class="flow">${tape}<div class="wire"></div><span class="green">Connected</span></div>
+    <div class="page-head"><h1>Add your first mirror</h1><p>No repositories are mirrored yet. Choose a public repository and a project path on ${e(hostname(snapshot.destination.url))}.</p>
+    <a class="button primary" href="#add">Add mirror</a></div></section>` + keys([['Help','#help'],['Add mirror','#add'],['Destination','#destination']]);
+  const f = filters.mirrors;
+  const hosts = [...new Set(snapshot.mirrors.map(m => provider(m.source)))].sort();
+  if (!hosts.includes(f.source)) f.source = '';
+  const items = snapshot.mirrors.filter(m =>
+    (!f.source || provider(m.source) === f.source) && (!f.status || (m.status ?? 'pending') === f.status) &&
+    [repoName(m.source), m.project, provider(m.source), serial(m.id)].join(' ').toLowerCase().includes(f.search.toLowerCase()));
+  const chosen = items.find(m => m.id === selectedMirror) ?? items.find(m => m.status === 'failed') ?? items[0];
+  selectedMirror = chosen?.id;
+  const suggestions = f.search.trim() ? commands.filter(([label]) => label.toLowerCase().startsWith(f.search.trim().toLowerCase())) : [];
+  const tools = `<div class="tools"><div class="search">${search('Find a mirror or run a command',f.search)}</div>
+    ${selectFilter('source','Filter by source',[['','All sources'],...hosts.map(h=>[h,h])],f.source)}
+    ${selectFilter('status','Filter by status',[['','All statuses'],...Object.entries(states)],f.status)}</div>` +
+    (suggestions.length ? '<div class="commands">'+suggestions.map(([label,target])=>target.startsWith('#') ? `<a class="button" href="${target}">${label}</a>` : button(label,target)).join('')+'</div>' : '');
+  const table = !chosen ? `<p class="panel">No matches. ${button('Clear filters','clear')}</p>` :
+    `<div id="table"><div class="row head"><span></span><span class="caps">Source repository</span><span class="caps">GitLab project</span>
+    <div class="scale"><span class="caps" title="Up to 64 recent runs per mapping">Sync history</span><div><span>−24h</span><span>−18h</span><span>−12h</span><span>−6h</span><span>Now</span></div></div>
+    <span class="caps">Status</span></div>` + items.map(m => `<div data-pick="${m.id}" class="row ${m===chosen?'selected':''}">
+    ${cartridge(m.id)}${sourceName(m)}<a href="#detail/${m.id}" title="Inspect ${e(m.project)}">${e(m.project)}</a>
+    ${timeline(m)}${pill(m.status)}<div class="act">${syncButton(m,true)}</div></div>`).join('')+'</div>'+summary(chosen);
+  return tools + table + keys([['Help','#help'],['Add mirror','#add'],['Inspect','#detail/'+selectedMirror,null,!chosen],
+    [chosen?.status==='failed'?'Retry':'Sync','sync',selectedMirror,!chosen||active(chosen)],['Sync all','sync-all',null,snapshot.mirrors.every(active)]]);
+}
+
+function runDetail(run) {
+  if (!run) return '<p class="muted">Run a sync to see its progress here.</p>';
+  const current = stages.indexOf(run.stage);
+  const steps = stages.map((stage,index)=>{
+    const done = run.status==='synced'||index<current;
+    const state = done ? 'Done' : index===current ? states[run.status] : 'Waiting';
+    return `<div class="prop"><span>${stage}</span><span class="${done?'green':state==='Failed'?'red':'gold'}">${state}</span></div>`;
+  });
+  return (active(run) ? `<div class="progress" aria-label="${states[run.status]}">${stages.map((_,i)=>`<i class="${i<=current?'lit':''}"></i>`).join('')}</div>` : '') +
+    steps.join('') + (run.error ? `<pre class="note red">${e(run.error)}</pre>` : '') +
+    (run.output ? `<details><summary>Git push output</summary><pre>${e(run.output)}</pre></details>` : '');
+}
+function detailView(m) {
+  const run = runs.find(r=>r.id===selectedRun) ?? runs.find(r=>r.project===m.project);
+  const term = filters.detail.search;
+  const matches = snapshot.mirrors.filter(r=>repoName(r.source).toLowerCase().includes(term.toLowerCase()));
+  return header(active(m)?'Sync in progress':'Mirror inspector','<a href="#mirrors">← Mirrors</a>',serial(m.id)) +
+    `<div class="panel flex">${cartridge(m.id)}<div class="ident">${sourceName(m)}<br><small>${e(m.source)}</small></div>
+    <span class="gold">→</span><a class="ident" ${snapshot.demo ? 'href="#destination"' : `href="${e(linkToProject(m.project))}" target="_blank" rel="noopener"`}>${e(m.project)} ↗<br><small>${e(hostname(snapshot.destination.url))}</small></a>${pill(m.status)}</div>
+    <div class="runs"><section class="panel"><h2>Recent runs</h2>
+    ${runs.slice(0,8).map(r=>`<button class="run ${r===run?'selected':''}" data-action="select-run" data-id="${r.id}">${stamp(r.started_at)}${pill(r.status)}</button>`).join('')||'No runs yet.'}
+    <div class="finder">${search('Find a mirror',term)}${term ? matches.map(r=>`<a class="run" href="#detail/${r.id}">${e(repoName(r.source))}</a>`).join('') || 'No matches.' : ''}</div></section>
+    <section class="panel"><h2>Run log ${run ? ' / '+e(fullTime(run.started_at)) : ''}</h2>${run && run.project!==m.project ? 'Previous path · '+e(run.project):''}${runDetail(run)}</section></div>
+    <div class="actions">${button('Remove mirror','remove',{id:m.id,disabled:active(m)})}<a class="button" href="#edit/${m.id}">Edit mapping</a>${syncButton(m)}</div>` +
+    keys([['Back','#mirrors'],['Edit mapping','#edit/'+m.id],['Remove','remove',m.id,active(m)],[m.status==='failed'?'Retry':'Sync','sync',m.id,active(m)]]);
+}
+function activityView() {
+  const f = filters.activity;
+  const items = runs.filter(r=>(!f.status||r.status===f.status)&&[repoName(r.source),r.project].join(' ').toLowerCase().includes(f.search.toLowerCase()));
+  const run = items.find(r=>r.id===selectedRun) ?? items[0];
+  return header('Activity','','Sync runs') + `<div class="tools"><div class="search">${search('Filter by repository or project',f.search)}</div>
+    ${selectFilter('status','Filter by result',[['','All results'],...Object.entries(states).filter(([k])=>k!=='pending')],f.status)}</div>
+    <div id="table"><div class="row head event">${['Time','ID','Source repository','GitLab project','Result','Run'].map(h=>`<span class="caps">${h}</span>`).join('')}</div>
+    ${items.map(r=>`<div data-pick="${r.id}" class="row event ${run===r?'selected':''}">${stamp(r.started_at)}${cartridge(r.mirror_id)}${sourceName(r)}<span>${e(r.project)}</span>${pill(r.status)}
+    <button class="act" aria-label="Inspect run ${r.id}" data-action="select-run" data-id="${r.id}">[ ↗ ]</button></div>`).join('') || (runs.length?'No matches on this page.':'No sync runs yet.')}</div>
+    ${offset||moreRuns ? '<div class="actions">'+button('Newer','newer',{disabled:!offset})+button('Older','older',{disabled:!moreRuns})+'</div>':''}
+    ${run ? `<section class="panel"><div class="flex"><div class="ident">${sourceName(run)} · ${e(fullTime(run.started_at))}</div>
+    ${run.mirror_id ? `<a class="button" href="#detail/${run.mirror_id}">Open mirror</a>`:'Mirror removed'}</div>${runDetail(run)}</section>`:''}`+
+    keys([['Back','#mirrors'],['Filter','focus'],['Inspect','#detail/'+run?.mirror_id,null,!run?.mirror_id]]);
+}
+function helpView() {
+  return header('Operator guide','<a href="#mirrors">Close ×</a>','Command Deck') +
+    `<section class="panel"><h2>Keyboard controls</h2><div class="help">${[['/','Focus search'],['↑ ↓','Move selection'],['Enter','Inspect or run command'],['Esc','Go back'],['F1 – F5','Actions in the footer'],['R','Retry in inspector']].map(([key,label])=>`<div class="prop"><span>${key}</span>${label}</div>`).join('')}</div></section>
+    <section class="panel"><h2>Console</h2><div class="help"><a class="button" href="#mirrors">Mirrors</a><a class="button" href="#add">Add mirror</a><a class="button" href="#activity">Activity</a><a class="button" href="#destination">Destination</a></div></section>
+    <p class="note">Syncs run on request. The timeline shows up to 64 runs per current mapping over the past 24 hours. <span class="green">■ Synced</span> · <span class="red">× Failed</span> · <span class="gold">■ Queued or syncing</span></p>` + keys([['Close','#mirrors']]);
+}
+function field(label, name, { value = '', placeholder = '', type = 'text', required = true, readonly = false, hidden = false } = {}) {
+  return `<label class="field" ${hidden ? 'hidden' : ''}>${label}<input type="${type}" name="${name}" value="${e(value)}" placeholder="${e(placeholder)}" ${required ? 'required' : ''} ${readonly ? 'readonly' : ''} autocomplete="off" spellcheck="false"></label>`;
+}
+
+function properties(rows) {
+  return `<dl class="properties">${rows.map(([name, value]) => `<div><dt>${e(name)}</dt><dd ${name==="Project" ? 'id="preview"' : ""}>${e(value)}</dd></div>`).join('')}</dl>`;
+}
+
+function formFooter(cancel, label) {
+  return `<div class="actions form-footer"><a class="button" href="${cancel}">Cancel</a><button class="primary" type="submit">${label}</button></div>`;
+}
+
+function mappingView(mirror = null) {
+  const title = mirror ? 'Edit mapping' : 'Add mirror';
+  const cancel = mirror ? `#detail/${mirror.id}` : '#mirrors';
+  return header(title, `<a class="back" href="${cancel}">← ${mirror ? e(repoName(mirror.source)) : 'All mirrors'}</a>`) +
+    `<form data-form="${mirror ? 'edit' : 'add'}" data-id="${mirror?.id ?? ''}">
+      <div class="split panel"><section><h2>01 / Repository mapping</h2>
+        ${field('Public clone URL', 'source', { type: 'url', value: mirror?.source, placeholder: 'https://github.com/owner/project.git', readonly: Boolean(mirror) })}
+        ${field('GitLab project path', 'project', { value: mirror?.project, placeholder: 'upstream/project' })}
+      </section><section><h2>02 / ${mirror ? 'Path change' : 'Mirror summary'}</h2>
+        <div class="flow">${mirror ? cartridge(mirror.id) : tape}<div class="wire"></div><span class="module">GITLAB</span></div>
+        ${mirror ? properties([['Current project', mirror.project], ['Project', mirror.project]]) : properties([['Destination', hostname(snapshot.destination.url)], ['Project', '—'], ['Copies', 'Branches and tags'], ['New project', 'Private']])}
+      </section></div>
+      <p class="note">${mirror ? 'Future syncs use the new path. The previous GitLab project is kept.' : 'Sync can overwrite or remove destination branches and tags.'}</p>
+      <p class="form-result" role="status" hidden></p>${formFooter(cancel, mirror ? 'Save changes' : 'Create and sync')}
+    </form>` + keys([['Help','#help'],['Cancel',cancel],[mirror?'Save changes':'Create and sync','submit']]);
+}
+
+function destinationView() {
+  const configured = snapshot.destination;
+  if (snapshot.demo) return header('Demo destination', '', 'Local simulation') +
+    `<section class="panel"><h2>Connection details</h2>
+    ${properties([['Instance', hostname(configured.url)], ['Account', configured.account], ['Mirrors', snapshot.mirrors.length]])}
+    <p class="note">All syncs are simulated. Changes last until the demo server restarts. No credentials are needed.</p></section>` +
+    keys([['Mirrors','#mirrors'],['Add mirror','#add'],['Activity','#activity']]);
+  return header(configured ? 'GitLab destination' : 'Connect GitLab') + `<form data-form="destination">
+    <div class="split panel"><section><h2>01 / Connection</h2>
+      ${field('GitLab instance URL', 'url', { type: 'url', value: configured?.url, placeholder: 'https://gitlab.example.com', readonly: Boolean(configured && snapshot.mirrors.length) })}
+      ${configured ? '<div class="token-state"><span>Personal access token</span><div class="masked" aria-label="Token saved">••••••••••••••••</div><button type="button" class="text-button" data-action="replace-token">Replace token</button></div>' : ''}
+      ${field(configured ? 'New personal access token' : 'Personal access token', 'token', { type: 'password', placeholder: 'Enter access token', required: !configured, hidden: Boolean(configured) })}
+      <p class="muted">Required scopes <code>api</code>, <code>write_repository</code></p>
+    </section><section><h2>02 / ${configured ? 'Connection status' : 'After connecting'}</h2>
+      <div class="flow">${tape}<div class="wire"></div><span class="module">GITLAB</span></div>
+      ${configured ? properties([['Status', 'Connected'], ['Instance', hostname(configured.url)], ['Account', configured.account]]) : '<ol class="onboarding"><li>Add a public clone URL</li><li>Choose a GitLab project path</li><li>Run the first sync</li></ol>'}
+    </section></div>
+    <p class="form-result" role="status" hidden></p><div class="actions form-footer">
+      ${configured ? '<button type="button" data-action="test-connection">Test connection</button>' : ''}
+      <button type="submit" class="primary">${configured ? 'Save changes' : 'Connect GitLab'}</button>
+    </div></form>` + keys([['Help','#help'],...(configured ? [['Test connection','test-connection']] : []),[configured?'Save changes':'Connect GitLab','submit']]);
+}
+
+function passwordView(mode) {
+  const change = mode === 'password';
+  const login = mode === 'login';
+  const title = change ? 'Change password' : login ? 'Sign in' : 'Create admin password';
+  const label = change ? 'Save password' : login ? 'Sign in' : 'Create password';
+  const hint = change ? 'Changing your password signs out other sessions.' :
+    login ? 'Enter your ECHO admin password.' : 'Choose a password for ECHO. You’ll use it to sign in after updates.';
+  const input = (name, text, complete) => `<label>${text}
+    <input name="${name}" autocomplete="${complete}" type="password" maxlength="1024" required></label>`;
+  return `<section class="center panel credentials">
+    <h2>${change ? 'Admin / Security' : login ? 'Admin / Access' : 'First run / Admin'}</h2>
+    <h1>${title}</h1><p class="muted">${hint}</p>
+    <form method="post" data-form="${mode}">
+      <input type="hidden" name="username" value="admin" autocomplete="username">
+      ${change ? input('current', 'Current password', 'current-password') : ''}
+      ${input('password', login ? 'Password' : 'New password', login ? 'current-password' : 'new-password')}
+      ${login ? '' : input('confirm', 'Confirm new password', 'new-password')}
+      <p class="form-result" role="status" hidden></p>
+      <div class="actions">${change ? '<a class="button" href="#mirrors">Cancel</a>' : ''}
+      <button class="primary" type="submit">${label}</button></div>
+    </form>
+    ${change ? '<button data-action="logout" class="signout">Sign out</button>' : ''}
+  </section>`;
+}
+
+function showAccess(setup) {
+  loadVersion++;
+  snapshot = { destination: null, mirrors: [] };
+  runs = [];
+  if (dialog.open) dialog.close('cancel');
+  document.querySelector('.masthead').classList.add('locked');
+  app.innerHTML = passwordView(setup ? 'setup' : 'login');
+  app.setAttribute('aria-busy','false');
+  app.querySelector('input[type=password]').focus();
+}
+
+function render() {
+  document.querySelector('.masthead').classList.remove('locked');
+  document.querySelector('[data-nav="admin"]').hidden = !snapshot.admin;
+  const { view, id } = route();
+  const current = snapshot.mirrors.find((item) => item.id === id);
+  const focused = document.activeElement?.dataset.filter;
+  const insertAt = focused === 'search' ? document.activeElement.selectionStart : null;
+  const connection = document.querySelector('#connection');
+  document.querySelector('.brand').classList.toggle('demo', Boolean(snapshot.demo));
+  connection.textContent = snapshot.destination ? hostname(snapshot.destination.url) : 'No destination';
+  connection.classList.toggle('connected', Boolean(snapshot.destination));
+  document.querySelectorAll('[data-nav]').forEach((item) => {
+    const selected = item.dataset.nav === (['destination', 'activity', 'admin'].includes(view) ? view : 'mirrors');
+    if (selected) item.setAttribute('aria-current', 'page');
+    else item.removeAttribute('aria-current');
+  });
+  const content = {
+    mirrors: mirrorsView,
+    detail: () => current ? detailView(current) : missing(),
+    add: () => mappingView(),
+    edit: () => current ? mappingView(current) : missing(),
+    activity: activityView,
+    destination: destinationView,
+    help: helpView,
+    admin: () => snapshot.admin ? passwordView('password') : helpView(),
+  };
+  const scroll = app.querySelector('#table')?.scrollTop ?? 0;
+  app.innerHTML = content[view]();
+  if (app.querySelector('#table')) app.querySelector('#table').scrollTop = scroll;
+  app.setAttribute('aria-busy', 'false');
+  if (focused) {
+    const next = app.querySelector(`[data-filter="${focused}"]`);
+    next?.focus();
+    if (insertAt !== null) next?.setSelectionRange(insertAt, insertAt);
+  }
+}
+
+function missing() {
+  return header('Mirror unavailable') + '<p class="panel">This mirror has been removed. <a href="#mirrors">All mirrors</a></p>';
+}
+
+async function refresh() {
+  const initial = route();
+  const version = ++loadVersion;
+  const query = initial.view === 'detail' && initial.id ? `/runs?mirror=${initial.id}` : `/runs?offset=${offset}`;
+  const [next, history] = await Promise.all([api('/state'), ['detail', 'activity'].includes(initial.view) ? api(query) : null]);
+  if (version !== loadVersion) return;
+  lastRefresh = performance.now();
+  snapshot = next;
+  runs = history?.runs ?? [];
+  moreRuns = history?.more ?? false;
+  if (!snapshot.destination && ['mirrors', 'detail', 'add', 'edit'].includes(initial.view)) {
+    location.replace('#destination');
+    return;
+  }
+  render();
+}
+
+function setError(form, message, error = true) {
+  const result = form.querySelector('.form-result');
+  result.hidden = false;
+  result.classList.toggle('error', error);
+  result.textContent = message;
+}
+
+function confirmAction(title, message, label, danger = false) {
+  const accept = document.querySelector('#confirm-action');
+  dialog.returnValue = 'cancel';
+  dialog.querySelector('#confirm-art').innerHTML = danger ? cartridge(route().id, true) : tape;
+  dialog.classList.toggle('removal', danger);
+  dialog.querySelector('#confirm-title').textContent = title;
+  dialog.querySelector('#confirm-message').textContent = message;
+  accept.textContent = label;
+  accept.className = danger ? 'danger' : 'primary';
+  dialog.showModal();
+  return new Promise((resolve) => dialog.addEventListener('close', () => resolve(dialog.returnValue === 'confirm'), { once: true }));
+}
+
+async function submit(form, test = false) {
+  if (pending || !form.reportValidity()) return;
+  pending = true;
+  const data = Object.fromEntries(new FormData(form));
+  const buttons = form.querySelectorAll('button');
+  buttons.forEach((button) => { button.disabled = true; });
+  try {
+    switch (form.dataset.form) {
+      case 'login':
+      case 'setup':
+      case 'password': {
+        if ('confirm' in data && data.password !== data.confirm) throw new Error('New passwords do not match.');
+        await api('/session/' + form.dataset.form, 'POST', data);
+        form.reset();
+        if (form.dataset.form === 'password') {
+          setError(form, 'Password changed. Other sessions have been signed out.', false);
+        } else await refresh();
+        break;
+      }
+      case 'destination': {
+        const result = await api(test ? '/destination/test' : '/destination', 'POST', data);
+        if (test) setError(form, `Connected as ${result.account}.`, false);
+        else {
+          flash(`Connected as ${result.account}.`);
+          if (snapshot.destination) await refresh();
+          else location.hash = '#mirrors';
+        }
+        break;
+      }
+      case 'add': {
+        const { id } = await api('/mirrors', 'POST', data);
+        location.hash = `#detail/${id}`;
+        flash('Mirror added. First sync queued.');
+        break;
+      }
+      case 'edit':
+        await api(`/mirrors/${form.dataset.id}`, 'PATCH', { project: data.project });
+        location.hash = `#detail/${form.dataset.id}`;
+        flash('Mapping saved.');
+        break;
+    }
+  } catch (error) { setError(form, error.message); }
+  finally {
+    pending = false;
+    buttons.forEach((button) => { button.disabled = false; });
+  }
+}
+
+async function act(action, id, button) {
+  const mirror = snapshot.mirrors.find((item) => item.id === id);
+  switch (action) {
+    case 'logout':
+      await api('/session/logout', 'POST', {});
+      location.replace('/');
+      return;
+    case 'focus': app.querySelector('[data-filter="search"]')?.focus(); return;
+    case 'submit': app.querySelector('form')?.requestSubmit(); return;
+    case 'sync':
+      selectedMirror = id;
+      await api(`/mirrors/${id}/sync`, 'POST');
+      selectedRun = null;
+      flash('Sync queued.');
+      break;
+    case 'sync-all': {
+      const accepted = await confirmAction('Sync all mirrors?', 'Sync can overwrite or remove destination branches and tags.', 'Sync all');
+      if (!accepted) return;
+      const { ids } = await api('/sync', 'POST');
+      flash(`${ids.length} ${ids.length === 1 ? 'sync' : 'syncs'} queued.`);
+      break;
+    }
+    case 'remove': {
+      if (!mirror) return;
+      const accepted = await confirmAction('Remove mirror?', `${repoName(mirror.source)} → ${mirror.project}. This removes the mapping from ECHO. The GitLab project and its contents are kept.`, 'Remove mirror', true);
+      if (!accepted) return;
+      await api(`/mirrors/${id}`, 'DELETE');
+      location.hash = '#mirrors';
+      flash('Mirror removed.');
+      return;
+    }
+    case 'select-run': selectedRun = id; render(); return;
+    case 'clear': Object.assign(filters.mirrors, { search: '', status: '', source: '' }); render(); return;
+    case 'newer': offset = Math.max(0, offset - 100); selectedRun = null; break;
+    case 'older': offset += 100; selectedRun = null; break;
+    case 'test-connection': await submit(app.querySelector('form'), true); return;
+    case 'replace-token': {
+      button.closest('.token-state').hidden = true;
+      const token = button.closest('form').elements.token;
+      token.closest('label').hidden = false;
+      token.required = true;
+      token.focus();
+      return;
+    }
+    default: return;
+  }
+  await refresh();
+}
+
+app.addEventListener('click', (event) => {
+  const button = event.target.closest('[data-action]');
+  if (!button && !event.target.closest('a')) {
+    const row = event.target.closest('[data-pick]');
+    if (row) {
+      if (route().view === 'activity') selectedRun = Number(row.dataset.pick);
+      else selectedMirror = Number(row.dataset.pick);
+      render();
+    }
+  }
+  if (button) void act(button.dataset.action, Number(button.dataset.id), button).catch((error) => flash(error.message, true));
+});
+
+app.addEventListener('submit', (event) => {
+  event.preventDefault();
+  void submit(event.target);
+});
+
+function updateFilter(input) {
+  const { view } = route();
+  if (input.dataset.filter && filters[view]) {
+    filters[view][input.dataset.filter] = input.value;
+    render();
+  }
+}
+app.addEventListener('input', (event) => {
+  if (event.target.type === 'search') updateFilter(event.target);
+  if (event.target.name === 'project') {
+    const preview = app.querySelector('#preview');
+    if (preview) preview.textContent = event.target.value || '—';
+  }
+});
+app.addEventListener('change', (event) => { if (event.target.matches('select[data-filter]')) updateFilter(event.target); });
+
+window.addEventListener('hashchange', () => {
+  if (route().view === 'detail') selectedMirror = route().id;
+  if (route().view !== 'mirrors' && app.querySelector('.commands')) filters.mirrors.search = '';
+  offset = 0;
+  selectedRun = null;
+  void refresh().catch((error) => flash(error.message, true));
+});
+
+document.addEventListener('keydown', event => {
+  if (event.ctrlKey || event.metaKey || event.altKey || dialog.open) return;
+  const { view, id } = route();
+  const key = event.key;
+  const query = app.querySelector('[data-filter="search"]');
+  if (/^F[1-5]$/.test(key)) {
+    const target = app.querySelector('footer')?.children[Number(key[1])-1];
+    if (target) { event.preventDefault(); if (!event.repeat) target.click(); }
+    return;
+  }
+  if (event.target.matches('input:not([type="search"]),select,textarea,[contenteditable]')) return;
+  if (key === 'Escape') {
+    if (query?.value) { query.value = ''; updateFilter(query); }
+    else if (view !== 'mirrors') location.hash = view === 'edit' ? '#detail/'+id : '#mirrors';
+    return;
+  }
+  if (key === '/' && query && event.target !== query) { event.preventDefault(); query.focus(); return; }
+  const rows = [...app.querySelectorAll('[data-pick]')];
+  if (rows.length && ['ArrowUp','ArrowDown'].includes(key)) {
+    event.preventDefault();
+    const i = rows.findIndex(row => row.classList.contains('selected'));
+    rows[(i + (key==='ArrowUp'?-1:1) + rows.length)%rows.length].click();
+    app.querySelector('.row.selected')?.scrollIntoView({block:'nearest'});
+  }
+  if (key==='Enter' && (event.target===query || event.target===document.body)) {
+    const command = app.querySelector('.commands > *');
+    if (command) {
+      filters.mirrors.search = '';
+      command.click();
+    }
+    else if (rows.length) app.querySelector('footer a[href^="#detail/"]')?.click();
+  }
+  if (key.toLowerCase()==='r' && view==='detail' && event.target!==query && !event.repeat &&
+      snapshot.mirrors.find(m=>m.id===id)?.status==='failed') app.querySelector('[data-action="sync"]')?.click();
+});
+
+setInterval(() => {
+  if (!snapshot.admin && !snapshot.demo) return;
+  if (document.hidden || dialog.open || pending || !['mirrors', 'detail', 'activity'].includes(route().view)) return;
+  if (snapshot.mirrors.some(active) || (route().view === 'mirrors' && performance.now() - lastRefresh > 60000)) void refresh().catch(() => {});
+}, 1400);
+
+void refresh().catch((error) => {
+  app.setAttribute('aria-busy', 'false');
+  if (!app.querySelector('.credentials')) app.textContent = error.message;
+});

@@ -1,0 +1,71 @@
+stages:
+  - test
+  - build
+
+workflow:
+  auto_cancel:
+    on_new_commit: interruptible
+
+variables:
+  ECHO_RUNNER_TAG: "kubernetes"
+  REGISTRY_INSECURE: "auto"
+
+default:
+  interruptible: true
+  tags:
+    - "$ECHO_RUNNER_TAG"
+
+.buildkit:
+  image:
+    name: moby/buildkit:rootless
+    entrypoint: [""]
+  variables:
+    BUILDKITD_FLAGS: --oci-worker-no-process-sandbox
+    CACHE_IMAGE: "$CI_REGISTRY_IMAGE:build-cache"
+  before_script:
+    - mkdir -p "$HOME/.docker"
+    - echo "{\"auths\":{\"$CI_REGISTRY\":{\"username\":\"$CI_REGISTRY_USER\",\"password\":\"$CI_REGISTRY_PASSWORD\"}}}" > "$HOME/.docker/config.json"
+    - |
+      # Same-host HTTP GitLab deployments may also serve the registry over HTTP.
+      if [ "$REGISTRY_INSECURE" = "true" ] || {
+        [ "$REGISTRY_INSECURE" = "auto" ] &&
+        [ "$CI_SERVER_PROTOCOL" = "http" ] &&
+        [ "${CI_REGISTRY%:*}" = "$CI_SERVER_HOST" ]
+      }; then
+        printf '[registry."%s"]\n  http = true\n  insecure = true\n' "$CI_REGISTRY" > /tmp/buildkitd.toml
+        export BUILDKITD_FLAGS="$BUILDKITD_FLAGS --config /tmp/buildkitd.toml"
+      fi
+  rules:
+    - if: '$CI_COMMIT_BRANCH'
+    - if: '$CI_COMMIT_TAG'
+
+test:
+  extends: .buildkit
+  stage: test
+  script:
+    - >-
+      buildctl-daemonless.sh build
+      --frontend dockerfile.v0
+      --local context=.
+      --local dockerfile=.
+      --opt target=test
+      --import-cache type=registry,ref="$CACHE_IMAGE"
+
+build-image:
+  extends: .buildkit
+  stage: build
+  script:
+    - |
+      IMAGE_NAMES="$CI_REGISTRY_IMAGE:$CI_COMMIT_SHA"
+      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
+        IMAGE_NAMES="$IMAGE_NAMES,$CI_REGISTRY_IMAGE:latest"
+      fi
+      export IMAGE_NAMES
+    - >-
+      buildctl-daemonless.sh build
+      --frontend dockerfile.v0
+      --local context=.
+      --local dockerfile=.
+      --import-cache type=registry,ref="$CACHE_IMAGE"
+      --export-cache type=registry,ref="$CACHE_IMAGE",mode=max
+      --output "type=image,\"name=$IMAGE_NAMES\",push=true"

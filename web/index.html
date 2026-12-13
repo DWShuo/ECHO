@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>ECHO</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <div id="shell">
+  <header class="masthead locked">
+    <a class="brand" href="#mirrors" aria-label="ECHO"><i class="art tape"></i>ECHO</a>
+    <nav aria-label="Main navigation">
+      <a href="#mirrors" data-nav="mirrors">Mirrors</a>
+      <a href="#activity" data-nav="activity">Activity</a>
+      <a href="#destination" data-nav="destination">Destination</a>
+      <a href="#admin" data-nav="admin">Admin</a>
+    </nav>
+    <a class="connection end" id="connection" href="#destination">Checking destination</a>
+  </header>
+  <main id="app" aria-busy="true"><p>Opening ECHO…</p></main>
+  </div>
+  <p id="notice" class="notice" role="status" hidden></p>
+  <dialog id="confirm" aria-labelledby="confirm-title">
+    <form method="dialog">
+      <div id="confirm-art"></div><h2 id="confirm-title"></h2>
+      <p id="confirm-message"></p>
+      <div class="actions"><button value="cancel" autofocus>Cancel</button><button id="confirm-action" value="confirm"></button></div>
+    </form>
+  </dialog>
+</body>
+</html>

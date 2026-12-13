@@ -1,0 +1,18 @@
+{
+  "gitlabUrl": "https://gitlab.example.com",
+  "dataDir": "data",
+  "mirrors": [
+    {
+      "source": "https://github.com/owner/project.git",
+      "project": "upstream-mirrors/github-project"
+    },
+    {
+      "source": "https://gitlab.com/group/project.git",
+      "project": "upstream-mirrors/gitlab-project"
+    },
+    {
+      "source": "https://forgejo.example.org/owner/project.git",
+      "project": "upstream-mirrors/forgejo-project"
+    }
+  ]
+}
