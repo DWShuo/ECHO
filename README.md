@@ -4,23 +4,36 @@ ECHO mirrors public Git repositories from GitHub, GitLab.com, Forgejo, and other
 
 ## Install with Docker Compose
 
-You need Docker with Compose v2 or later and a GitLab instance for your mirrors.
+You need Docker with Compose v2 or later and a GitLab instance for your mirrors. Save [docker-compose.yaml](docker-compose.yaml) in a directory on your Docker host. Run the Compose commands below from that directory.
+
+### Deployment settings
+
+By default, ECHO is available only on the Docker host at [http://127.0.0.1:4321](http://127.0.0.1:4321). You can skip the `.env` file if the defaults work for you. To change a setting, add it to `.env` beside `docker-compose.yaml`. Use [`.env.example`](.env.example) as a template.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ECHO_IMAGE` | `ghcr.io/dwshuo/echo:latest` | Image to run, including the registry path and tag |
+| `ECHO_DATA_DIR` | `./data/compose` | Persistent host directory mounted at `/data` |
+| `ECHO_BIND` | `127.0.0.1` | Host address to listen on |
+| `ECHO_PORT` | `4321` | Port to open on the Docker host |
+| `ECHO_ORIGIN` | `http://127.0.0.1` with the published port | Exact browser origin, including scheme and any nonstandard port |
+| `ECHO_HTTP_GITLAB` | Empty | Allow HTTP for this specific GitLab URL on a trusted network |
+
+For direct LAN access, set `ECHO_BIND=0.0.0.0`, choose the host port, and set `ECHO_ORIGIN` to the actual browser URL. HTTP origins must use loopback or a private IPv4 address. Restrict inbound access to trusted clients. For HTTPS, set the external origin and preserve Host, Origin and Authorization through the reverse proxy.
+
+Use HTTPS for GitLab when possible. HTTP exposes credentials and repository traffic in transit. If your GitLab server requires HTTP, set `ECHO_HTTP_GITLAB` to its base URL and enter the same URL in Destination. This is independent of the Docker registry transport. Enter the GitLab token through the UI.
 
 ### Option 1 — Use the public GHCR image (default)
 
-Compose pulls `ghcr.io/dwshuo/echo:latest` from GitHub Container Registry (GHCR). The image runs on Linux AMD64. You can start ECHO without a source checkout, a GitHub login, or a local build.
-
-Save [docker-compose.yaml](docker-compose.yaml) in a directory on your Docker host. Run these commands from that directory:
+On Linux AMD64, start ECHO with the public image from GitHub Container Registry (GHCR). You don't need a GitHub account or a source checkout.
 
 ```sh
-docker compose pull
-docker compose up -d --wait
-docker compose ps
+docker compose up -d
 ```
 
-No `.env` file is required for the defaults. Continue with [first sign-in](#first-sign-in).
+Continue with [first sign-in](#first-sign-in).
 
-**Switching an existing installation to GHCR?** Remove only the `ECHO_IMAGE` override from your `.env` file or shell. Keep your data directory and other settings. Run `docker compose config --images` to confirm the image before you update.
+**Switching to GHCR?** Remove the `ECHO_IMAGE` override from your `.env` file or shell before starting ECHO. Keep your data directory and other settings.
 
 ### Option 2 — Build with your own GitLab runners and registry
 
@@ -37,42 +50,21 @@ GitLab supplies the registry address and job credentials. Every branch or tag bu
 
 #### Point Compose at your build
 
-Save [docker-compose.yaml](docker-compose.yaml) on the Docker host. Create or edit `.env` in the same directory. Set `ECHO_IMAGE` to your GitLab registry path and tag to override GHCR. For example:
+Set `ECHO_IMAGE` in `.env` beside `docker-compose.yaml` to the image path and tag you copied from GitLab. For example:
 
 ```dotenv
 ECHO_IMAGE=registry.example.org/team/echo:latest
 ```
 
-Use the registry host and port from your image path. For a private registry, sign in with an account or deploy token that has `read_registry` access. Replace the example host below with yours.
+For a private registry, make sure the Docker host is signed in to the registry with `read_registry` access. Then start ECHO:
 
 ```sh
-docker login registry.example.org
-docker compose config --images
-docker compose pull
-docker compose up -d --wait
-docker compose ps
+docker compose up -d
 ```
 
-Check that `docker compose config --images` shows your GitLab image and that `echo` becomes healthy. You can use the same Compose file for local builds, GitLab, and GHCR.
+Continue with [first sign-in](#first-sign-in).
 
 **HTTP registries.** The pipeline variable `REGISTRY_INSECURE` defaults to `auto`. It uses HTTP only when GitLab uses HTTP and the registry shares its hostname. Set it to `false` to require TLS or `true` for an HTTP-only registry. The Docker host must also permit HTTP for that specific registry. This setting is separate from `ECHO_HTTP_GITLAB`.
-
-### Option 3: Build locally
-
-Clone this repository or extract the source archive. In the project directory, create or edit `.env` and set the local image tag:
-
-```dotenv
-ECHO_IMAGE=localhost/echo:local
-```
-
-Build the image and start ECHO from that directory:
-
-```sh
-docker build -t localhost/echo:local .
-docker compose up -d --wait
-```
-
-Keep the override in place for future local builds. Continue with [first sign-in](#first-sign-in).
 
 ### How GitHub image tags work
 
@@ -110,38 +102,17 @@ The Command Deck dashboard shows up to 64 runs from the last 24 hours for each c
 
 The console supports **Sync** and **Sync all**, per-stage progress, retry, activity history, changing a project's destination path, and removing a mapping while keeping its GitLab project. Use `/` to focus search and `R` on a failed mirror's inspector to retry it. Syncs run when requested.
 
-## Deployment settings
-
-The defaults bind the console to loopback and store its data in `./data/compose`. To customize the deployment, copy [`.env.example`](.env.example) to `.env` beside `docker-compose.yaml` if you do not already have one. Keep the file private. Run `docker compose config` to check the resolved settings, then `docker compose up -d --wait` to apply them.
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `ECHO_IMAGE` | `ghcr.io/dwshuo/echo:latest` | Local tag or full registry image reference |
-| `ECHO_DATA_DIR` | `./data/compose` | Persistent host directory mounted at `/data` |
-| `ECHO_BIND` | `127.0.0.1` | Host interface for the published port |
-| `ECHO_PORT` | `4321` | Published TCP port |
-| `ECHO_ORIGIN` | `http://127.0.0.1` with the published port | Exact browser origin, including scheme and any nonstandard port |
-| `ECHO_HTTP_GITLAB` | Empty | Optional exact HTTP GitLab base URL for a trusted network |
-
-For direct LAN access, set `ECHO_BIND=0.0.0.0`, choose the host port, and set `ECHO_ORIGIN` to the actual browser URL. HTTP origins must use loopback or a private IPv4 address. Restrict inbound access to trusted clients. For HTTPS, set the external origin and preserve Host, Origin and Authorization through the reverse proxy.
-
-Use HTTPS for GitLab when possible. HTTP exposes credentials and repository traffic in transit. If your GitLab server requires HTTP, set `ECHO_HTTP_GITLAB` to its base URL and enter the same URL in Destination. This is independent of the Docker registry transport. Enter the GitLab token through the UI.
-
 ## Updates and backups
 
-**Registry images.** From the existing Compose directory, run:
+To update to the newest image for your configured tag, run this from the Compose directory:
 
 ```sh
-docker compose pull
-docker compose up -d --wait
-docker compose ps
+docker compose up -d --pull always
 ```
 
-For a rollback, set `ECHO_IMAGE` to a compatible image tagged with a previous commit SHA and repeat the commands.
+To roll back, set `ECHO_IMAGE` to a compatible image tagged with a previous commit SHA and run the same command.
 
-**Local builds.** Get the new source and repeat the [local build](#option-3-build-locally) in the same directory. To run the build checks and Git integration tests, use `docker build --target test .`.
-
-**Keep your data.** Use the same Compose project name and data directory. If you replace an older Compose file, first record the image, bind address, port, browser origin, GitLab HTTP exception, and data directory in `.env`. Compare `docker compose config` before and after the change.
+**Keep your data.** Keep the same data directory across updates. If you replace an older Compose file, first save any custom settings in `.env` so the new file uses the same image, network settings, and storage.
 
 ### Change or recover the admin password
 
@@ -154,7 +125,7 @@ For a rollback, set `ECHO_IMAGE` to a compatible image tagged with a previous co
 
 The entrypoint prepares `/data` and starts Bun as UID 1000. The default host directory is `./data/compose`. Set `ECHO_DATA_DIR` to a dedicated directory to change it. Keep the admin password, SQLite database, token key and clones together. Stop the service before copying this directory for backup. Never share it between running instances.
 
-## Start the web app locally
+## Local development with Bun
 
 Install Bun and Git 2.31 or later, then run this from the project directory:
 
