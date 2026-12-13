@@ -4,19 +4,13 @@ ECHO mirrors public Git repositories from GitHub, GitLab.com, Forgejo, and other
 
 ## Install with Docker Compose
 
-You need Docker with Compose v2 or later and a GitLab instance for your mirrors. You can run ECHO without a GitLab runner or a container registry.
+You need Docker with Compose v2 or later and a GitLab instance for your mirrors.
 
-### Option 1 — No GitLab build infrastructure
+### Option 1 — Use the public GHCR image (default)
 
-#### Use GitHub Container Registry (GHCR)
+Compose pulls `ghcr.io/dwshuo/echo:latest` from GitHub Container Registry (GHCR). The image runs on Linux AMD64. You can start ECHO without a source checkout, a GitHub login, or a local build.
 
-Save [docker-compose.yaml](docker-compose.yaml) in a directory on your Docker host. Create a file named `.env` beside it, or edit your existing one. Set the image to:
-
-```dotenv
-ECHO_IMAGE=ghcr.io/dwshuo/echo:latest
-```
-
-Run these commands from that directory:
+Save [docker-compose.yaml](docker-compose.yaml) in a directory on your Docker host. Run these commands from that directory:
 
 ```sh
 docker compose pull
@@ -24,18 +18,9 @@ docker compose up -d --wait
 docker compose ps
 ```
 
-The public image is built for Linux on AMD64. No GitHub login is required. Continue with [first sign-in](#first-sign-in).
+No `.env` file is required for the defaults. Continue with [first sign-in](#first-sign-in).
 
-#### Build locally
-
-Clone this repository or extract the source archive. From the project directory, run:
-
-```sh
-docker build -t localhost/echo:local .
-docker compose up -d --wait
-```
-
-The image tag matches the default in [docker-compose.yaml](docker-compose.yaml). On a fresh installation you can skip the `.env` file. Continue with [first sign-in](#first-sign-in).
+**Switching an existing installation to GHCR?** Remove only the `ECHO_IMAGE` override from your `.env` file or shell. Keep your data directory and other settings. Run `docker compose config --images` to confirm the image before you update.
 
 ### Option 2 — Build with your own GitLab runners and registry
 
@@ -52,9 +37,7 @@ GitLab supplies the registry address and job credentials. Every branch or tag bu
 
 #### Point Compose at your build
 
-On the Docker host, save [docker-compose.yaml](docker-compose.yaml) and [`.env.example`](.env.example) in the same directory. For a new installation, copy `.env.example` to `.env`. If you already have a `.env` file, edit it in place.
-
-**The only image setting you need to change is `ECHO_IMAGE`.** Replace `localhost/echo:local` with your registry path and tag. For example:
+Save [docker-compose.yaml](docker-compose.yaml) on the Docker host. Create or edit `.env` in the same directory. Set `ECHO_IMAGE` to your GitLab registry path and tag to override GHCR. For example:
 
 ```dotenv
 ECHO_IMAGE=registry.example.org/team/echo:latest
@@ -74,9 +57,26 @@ Check that `docker compose config --images` shows your GitLab image and that `ec
 
 **HTTP registries.** The pipeline variable `REGISTRY_INSECURE` defaults to `auto`. It uses HTTP only when GitLab uses HTTP and the registry shares its hostname. Set it to `false` to require TLS or `true` for an HTTP-only registry. The Docker host must also permit HTTP for that specific registry. This setting is separate from `ECHO_HTTP_GITLAB`.
 
+### Option 3: Build locally
+
+Clone this repository or extract the source archive. In the project directory, create or edit `.env` and set the local image tag:
+
+```dotenv
+ECHO_IMAGE=localhost/echo:local
+```
+
+Build the image and start ECHO from that directory:
+
+```sh
+docker build -t localhost/echo:local .
+docker compose up -d --wait
+```
+
+Keep the override in place for future local builds. Continue with [first sign-in](#first-sign-in).
+
 ### How GitHub image tags work
 
-The [GitHub Actions workflow](.github/workflows/docker-publish.yml) runs the Dockerfile’s test stage before publishing the runtime image. Each successful build publishes a tag with the full commit SHA. Pushes to `main` also update `latest`. A Git tag like `v1.2.3` publishes the matching image tag without moving `latest`. To pin a build, replace `latest` in `ECHO_IMAGE` with its full SHA or release tag.
+The [GitHub Actions workflow](.github/workflows/docker-publish.yml) runs the Dockerfile’s test stage before publishing the runtime image. Each successful build publishes a tag with the full commit SHA. Pushes to `main` also update `latest`. A Git tag like `v1.2.3` publishes the matching image tag without moving `latest`. To pin a build, set `ECHO_IMAGE` in `.env` to `ghcr.io/dwshuo/echo:<tag>`, replacing `<tag>` with the full commit SHA or release tag.
 
 If you maintain a fork, the workflow uses your repository’s lowercase GHCR path and the built-in `GITHUB_TOKEN`. After the first publish, make the package public in its GitHub package settings if you want anonymous pulls. If you mirror from GitLab, make sure your release tags reach GitHub.
 
@@ -116,7 +116,7 @@ The defaults bind the console to loopback and store its data in `./data/compose`
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `ECHO_IMAGE` | `localhost/echo:local` | Local tag or full registry image reference |
+| `ECHO_IMAGE` | `ghcr.io/dwshuo/echo:latest` | Local tag or full registry image reference |
 | `ECHO_DATA_DIR` | `./data/compose` | Persistent host directory mounted at `/data` |
 | `ECHO_BIND` | `127.0.0.1` | Host interface for the published port |
 | `ECHO_PORT` | `4321` | Published TCP port |
@@ -139,7 +139,7 @@ docker compose ps
 
 For a rollback, set `ECHO_IMAGE` to a compatible image tagged with a previous commit SHA and repeat the commands.
 
-**Local builds.** Get the new source and repeat the [local build](#build-locally) in the same directory. To run the build checks and Git integration tests, use `docker build --target test .`.
+**Local builds.** Get the new source and repeat the [local build](#option-3-build-locally) in the same directory. To run the build checks and Git integration tests, use `docker build --target test .`.
 
 **Keep your data.** Use the same Compose project name and data directory. If you replace an older Compose file, first record the image, bind address, port, browser origin, GitLab HTTP exception, and data directory in `.env`. Compare `docker compose config` before and after the change.
 

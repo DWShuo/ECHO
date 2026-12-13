@@ -1,6 +1,8 @@
 services:
   echo:
-    image: "${ECHO_IMAGE:-localhost/echo:local}"
+    # To use your self-hosted GitLab Container Registry, set ECHO_IMAGE in .env
+    # to your project's image path, e.g. ECHO_IMAGE=registry.example.org/team/echo:latest
+    image: "${ECHO_IMAGE:-ghcr.io/dwshuo/echo:latest}"
     restart: unless-stopped
     init: true
     environment:
