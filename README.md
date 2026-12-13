@@ -8,11 +8,13 @@ You need Docker with Compose v2 or later and a GitLab instance for your mirrors.
 
 ### Option 1 — No GitLab build infrastructure
 
-**GitHub Container Registry (GHCR) — planned.** ECHO does not have a public GHCR image yet. For now, use the [local build](#build-locally-today) below.
+#### Use GitHub Container Registry (GHCR)
 
-#### Use GHCR after the first public release
+Save [docker-compose.yaml](docker-compose.yaml) in a directory on your Docker host. Create a file named `.env` beside it, or edit your existing one. Set the image to:
 
-Once the image is available, you will only need [docker-compose.yaml](docker-compose.yaml) and a file named `.env` in the same directory. Set `ECHO_IMAGE` in `.env` to the full image reference from the release. The format is `ghcr.io/<owner>/echo:<tag>`. This is a placeholder.
+```dotenv
+ECHO_IMAGE=ghcr.io/dwshuo/echo:latest
+```
 
 Run these commands from that directory:
 
@@ -22,9 +24,9 @@ docker compose up -d --wait
 docker compose ps
 ```
 
-A public image requires no GitHub login. Continue with [first sign-in](#first-sign-in).
+The public image is built for Linux on AMD64. No GitHub login is required. Continue with [first sign-in](#first-sign-in).
 
-#### Build locally today
+#### Build locally
 
 Clone this repository or extract the source archive. From the project directory, run:
 
@@ -71,6 +73,12 @@ docker compose ps
 Check that `docker compose config --images` shows your GitLab image and that `echo` becomes healthy. You can use the same Compose file for local builds, GitLab, and GHCR.
 
 **HTTP registries.** The pipeline variable `REGISTRY_INSECURE` defaults to `auto`. It uses HTTP only when GitLab uses HTTP and the registry shares its hostname. Set it to `false` to require TLS or `true` for an HTTP-only registry. The Docker host must also permit HTTP for that specific registry. This setting is separate from `ECHO_HTTP_GITLAB`.
+
+### How GitHub image tags work
+
+The [GitHub Actions workflow](.github/workflows/docker-publish.yml) runs the Dockerfile’s test stage before publishing the runtime image. Each successful build publishes a tag with the full commit SHA. Pushes to `main` also update `latest`. A Git tag like `v1.2.3` publishes the matching image tag without moving `latest`. To pin a build, replace `latest` in `ECHO_IMAGE` with its full SHA or release tag.
+
+If you maintain a fork, the workflow uses your repository’s lowercase GHCR path and the built-in `GITHUB_TOKEN`. After the first publish, make the package public in its GitHub package settings if you want anonymous pulls. If you mirror from GitLab, make sure your release tags reach GitHub.
 
 ## First sign-in
 
@@ -131,7 +139,7 @@ docker compose ps
 
 For a rollback, set `ECHO_IMAGE` to a compatible image tagged with a previous commit SHA and repeat the commands.
 
-**Local builds.** Get the new source and repeat the [local build](#build-locally-today) in the same directory. To run the build checks and Git integration tests, use `docker build --target test .`.
+**Local builds.** Get the new source and repeat the [local build](#build-locally) in the same directory. To run the build checks and Git integration tests, use `docker build --target test .`.
 
 **Keep your data.** Use the same Compose project name and data directory. If you replace an older Compose file, first record the image, bind address, port, browser origin, GitLab HTTP exception, and data directory in `.env`. Compare `docker compose config` before and after the change.
 
