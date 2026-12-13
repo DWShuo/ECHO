@@ -1,6 +1,8 @@
-# ECHO
+# ECHO — Mirror public Git repositories to self-hosted GitLab
 
-ECHO mirrors public Git repositories from GitHub, GitLab.com, Forgejo, and other HTTP(S) Git hosts into your own GitLab instance. Start a sync from the web console or CLI to copy branches and tags on demand. The console shows sync history and lets you retry failed syncs.
+ECHO is a self-hosted Git mirroring tool that copies public repositories from GitHub, GitLab, Forgejo, Gitea and other HTTP(S) Git hosts into private projects on your own GitLab instance.
+
+Mirror a library from GitHub to GitLab, then use **Sync all** to refresh it alongside your other dependencies. Sync branches and tags on demand from the web console or CLI. The dashboard shows 24 hours of sync history so you can spot failures, inspect the logs and retry.
 
 ![ECHO dashboard showing six demo mirrors, their 24-hour sync history, and a successful GitHub-to-GitLab sync](docs/echo-dashboard.png)
 
@@ -10,26 +12,26 @@ You need Docker with Compose v2 or later and a GitLab instance for your mirrors.
 
 ### Deployment settings
 
-Docker Compose publishes port `4321` on all IPv4 interfaces by default. **Restrict access before starting ECHO.** The first person to complete setup gets administrator access.
+Docker Compose publishes ECHO on all IPv4 interfaces (`0.0.0.0`) on port `4321` by default. For a homelab, leave `ECHO_BIND` as is.
 
-To override the defaults, copy [`.env.example`](.env.example) to `.env` beside `docker-compose.yaml`.
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `ECHO_IMAGE` | `ghcr.io/dwshuo/echo:latest` | Image to run, including the registry path and tag |
-| `ECHO_DATA_DIR` | `./data/compose` | Persistent host directory mounted at `/data` |
-| `ECHO_BIND` | `0.0.0.0` | Use `127.0.0.1` for host-only access. |
-| `ECHO_PORT` | `4321` | Port to open on the Docker host |
-| `ECHO_ORIGIN` | `http://127.0.0.1` with the published port | URL you use to open ECHO in your browser, including scheme and any nonstandard port, without a path |
-| `ECHO_HTTP_GITLAB` | Empty | Base URL of your self-hosted GitLab instance if it uses HTTP, e.g. `http://192.168.1.20`. Leave empty for HTTPS. |
-
-**Opening ECHO from another device** requires setting `ECHO_ORIGIN` to the exact URL you open in your browser. By default, ECHO accepts only local hostnames even though Docker publishes the port on all interfaces. For example, if your Docker host is `192.168.1.10`, add this to `.env` before starting ECHO and open that URL from your LAN.
+Create `.env` beside `docker-compose.yaml` and set `ECHO_ORIGIN` to the URL you’ll open in your browser. Replace `192.168.1.10` with your Docker host’s LAN IP.
 
 ```dotenv
 ECHO_ORIGIN=http://192.168.1.10:4321
 ```
 
-HTTP origins must use loopback or a private IPv4 address. For HTTPS, set `ECHO_ORIGIN` to ECHO’s external HTTPS URL and preserve Host, Origin and Authorization through the reverse proxy.
+If you use an HTTPS reverse proxy, set `ECHO_ORIGIN` to the console URL, such as `https://echo.example.com`. Forward requests to port `4321` and preserve the Host, Origin and Authorization headers.
+
+See [`.env.example`](.env.example) for all settings.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `ECHO_IMAGE` | `ghcr.io/dwshuo/echo:latest` | Image to run, including the registry path and tag |
+| `ECHO_DATA_DIR` | `./data/compose` | Persistent host directory mounted at `/data` |
+| `ECHO_BIND` | `0.0.0.0` | Publishes ECHO on all IPv4 interfaces by default. |
+| `ECHO_PORT` | `4321` | Port to open on the Docker host |
+| `ECHO_ORIGIN` | Localhost on the published port | URL you use to open ECHO in your browser, including scheme and any nonstandard port, without a path |
+| `ECHO_HTTP_GITLAB` | Empty | Base URL of your self-hosted GitLab instance if it uses HTTP, e.g. `http://192.168.1.20`. Leave empty for HTTPS. |
 
 **Where to enter your self-hosted GitLab URL**
 
@@ -89,9 +91,7 @@ If you maintain a fork, the workflow uses your repository’s lowercase GHCR pat
 
 ## First sign-in
 
-If you set `ECHO_ORIGIN`, open that URL. Otherwise, open [ECHO on localhost](http://127.0.0.1:4321) from the Docker host. If Docker runs on another machine, configure [LAN access](#deployment-settings) or open an SSH tunnel from your workstation with `ssh -L 4321:127.0.0.1:4321 user@server`.
-
-**Keep access restricted until you set the admin password.** The first person to complete setup gets administrator access. Enter your new password twice and select **Create password**. If ECHO already has a password, sign in with it. See [password changes and recovery](#change-or-recover-the-admin-password) for help.
+Open the URL you set in `ECHO_ORIGIN`. Enter your new password twice and select **Create password**. If ECHO already has a password, sign in with it. See [password changes and recovery](#change-or-recover-the-admin-password) for help.
 
 ## Connect GitLab
 
@@ -122,7 +122,7 @@ The console supports **Sync** and **Sync all**, per-stage progress, retry, activ
 To update to the newest image for your configured tag, run this from the Compose directory:
 
 ```sh
-docker compose up -d --pull always
+docker compose pull && docker compose up -d
 ```
 
 To roll back, set `ECHO_IMAGE` to a compatible image tagged with a previous commit SHA and run the same command.
@@ -148,9 +148,9 @@ Install Bun and Git 2.31 or later, then run this from the project directory:
 bun run server.ts
 ```
 
-Follow the [first sign-in](#first-sign-in) and [GitLab setup](#connect-gitlab) instructions above.
+Open http://localhost:4321 and follow the [first sign-in](#first-sign-in) and [GitLab setup](#connect-gitlab) instructions above.
 
-The server listens on loopback and is designed for one local operator. For a server on another machine, run the app there and forward the port with `ssh -L 4321:127.0.0.1:4321 user@server`. At-rest token encryption uses the `token.key` file in `data/web`, next to the SQLite database and above the Git clone cache. Keep those files together when backing up the app. `MIRROR_PORT` and `MIRROR_DATA_DIR` override the defaults. Run one web process per data directory.
+At-rest token encryption uses the `token.key` file in `data/web`, next to the SQLite database and above the Git clone cache. Keep those files together when backing up the app. `MIRROR_PORT` and `MIRROR_DATA_DIR` override the defaults. Run one web process per data directory.
 
 ## Run a mirror from the CLI
 
@@ -175,7 +175,7 @@ The worker fetches heads and tags into a bare cache, looks up or creates the pro
 
 ## Local demo
 
-Run `bun run server.ts --demo` and open http://127.0.0.1:4367. The DEMO badge identifies a separate in-memory database with six sample mirrors. Retry, Sync all, and newly added mirrors simulate the sync stages locally. Restart the demo to restore the original data. The regular server uses port 4321.
+Run `bun run server.ts --demo` and open http://localhost:4367. The DEMO badge identifies a separate in-memory database with six sample mirrors. Retry, Sync all, and newly added mirrors simulate the sync stages locally. Restart the demo to restore the original data. The regular server uses port 4321.
 
 ## License
 
