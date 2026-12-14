@@ -34,7 +34,7 @@ button{padding:.23em .48em;white-space:nowrap}
 button:hover,[data-pick]:hover:not(button){background-color:#ffb3291b;color:#ffbf54}
 button:focus-visible,input:focus,select:focus,[tabindex]:focus-visible{outline:1px solid var(--gold);outline-offset:2px}
 
-.primary,.primary:hover,kbd{color:#1c0c01;background:linear-gradient(115deg,#ffa91b,#ffc04a);text-shadow:none}
+.primary,.button.primary,.primary:hover,kbd{color:#1c0c01;background:linear-gradient(115deg,#ffa91b,#ffc04a);text-shadow:none}
 .primary:hover{filter:brightness(1.13)}
 .outline,input,select{border-color:var(--edge)}
 .outline{color:var(--gold)}
