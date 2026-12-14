@@ -1,3 +1,4 @@
+import { sample } from './editor';
 import { cacheKey } from './cache';
 import { day, type Usage } from './storage';
 import { syncStages } from './mirror';
@@ -19,6 +20,7 @@ export function demoState() {
     const source = 'https://' + path + '.git';
     const project = 'upstream/' + path.split('/').pop();
     const id = state.addMirror({ source, project });
+    state.record(id,{projectId:id,refs:[...sample().refs]},'private');
     return ages.map(age => ({ mirror: { id, source, project }, age }));
   });
   const now = Date.now();

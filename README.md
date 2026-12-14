@@ -1,6 +1,6 @@
 # ECHO — Mirror public Git repositories to self-hosted GitLab
 
-ECHO is a self-hosted Git mirroring tool that copies public repositories from GitHub, GitLab, Forgejo, Gitea and other HTTP(S) Git hosts into private projects on your own GitLab instance.
+ECHO is a self-hosted Git mirroring tool that copies public repositories from GitHub, GitLab, Forgejo, Gitea and other HTTP(S) Git hosts into your own GitLab instance. Mirror an entire repository, follow its default branch or sync just the branches you need.
 
 Mirror a library from GitHub to GitLab, then use **Sync all** to refresh it alongside your other dependencies. Sync branches and tags on demand from the web console or CLI. The dashboard shows 24 hours of sync history so you can spot failures, inspect the logs and retry.
 
@@ -53,24 +53,40 @@ Once the `echo` service is healthy, open the URL you set in `ECHO_ORIGIN`. Enter
 
 ### Create your first mirror
 
-**Choose an unused project path.** Each sync can overwrite branches and tags in GitLab and delete any missing from the source. Keep independent backups if you need to recover deleted history.
-
-Select **Add mirror** and fill in both fields. This example mirrors GitHub’s Hello-World repository into an existing `upstream` group.
-
-| Field | Example |
-| --- | --- |
-| Public clone URL | `https://github.com/octocat/Hello-World.git` |
-| GitLab project path | `upstream/hello-world` |
-
-Replace `upstream` with your namespace. Select **Create and sync**. ECHO creates a private GitLab project. When **Mirrors** shows **Synced**, open the new project in GitLab and check that the default branch and latest commit match the source.
+1. Select **Add mirror** and paste the public clone URL, for example `https://github.com/octocat/Hello-World.git`. ECHO lists branches and counts tags without cloning the repository.
+2. Choose a GitLab namespace. ECHO fills in the project name from the URL. For example, selecting the `upstream` group gives you `upstream/Hello-World`. You can type a different name or select **Auto** to restore the suggestion.
+3. Choose the branches, tags and visibility below. Select **Create and sync**, review the summary and confirm. ECHO creates the project for you. Choose an unused path so the mirror has a dedicated project.
+4. Once the mirror shows **Synced**, open the GitLab project from the inspector and check the default branch and latest commit.
 
 Keep the generated project description intact. ECHO uses it to verify the source on later runs. Issues, merge requests and Git LFS objects stay outside the mirror.
+
+### Choose what to mirror
+
+| Setting | Behavior |
+| --- | --- |
+| **All branches** (default) | Includes new source branches on subsequent syncs. |
+| **Default only** | Follows the source default branch. If the default changes, ECHO keeps the old GitLab branch and starts tracking the new one. |
+| **Selected** | Search and check one or more branches. Choose the GitLab default if you select several. A missing selection stops the run before ECHO updates GitLab. |
+| **Mirror tags** (on by default) | Includes all tags. Tags can pull in history from branches you excluded. Turn this off for the smallest branch-only mirror. |
+| **Visibility** | Choose **Private** (default), **Internal** or **Public**. GitLab permissions, group visibility and instance policy still apply. Wider access requires confirmation. |
+
+For example, to mirror only `main` even if the upstream default changes, choose **Selected**, check `main` and switch **Mirror tags** off. ECHO fetches that branch and its reachable history. Changing the tracked references invalidates the old local cache. Keeping excluded branches in GitLab still uses space there.
+
+Save your preferred namespace, automatic naming, branch mode, tags and visibility under **Destination → Mirror defaults**. These defaults apply to new mirrors only. With **Selected**, choose the specific names when adding each repository.
+
+### Change an existing mirror
+
+Open the inspector and select **Edit mirror → Review changes**. Excluded branches and tags stay in GitLab by default. To remove the listed copies, enable removal and type the exact project path. ECHO checks each previously synced commit or tag ID before deletion. If GitLab changed one, review the settings again. A new project path leaves the old project intact. Visibility changes affect the entire project, including any retained history.
+
+**A mirror can overwrite history.** Source updates can force-update tracked references. Removing a tracked source branch in **All branches** mode or deleting a tracked tag with tags enabled can also remove its GitLab copy. GitLab protection rules may block updates. Keep independent backups.
+
+Existing installations keep their original full-sync behavior until you apply settings to a mirror. Legacy full sync can prune destination-only branches and tags. After upgrading, a successful sync records which references ECHO manages. Without that record, the editor keeps existing GitLab copies when narrowing the scope. Clearing the cache preserves the tracking record.
 
 ## Everyday use
 
 - Select **Sync** for one mirror or **Sync all** for the whole list. There is no built-in schedule. **Synced** describes the last run.
 - Select a mirror and press Enter to inspect a run. **Activity** shows runs across projects. Press F1 for keyboard shortcuts.
-- **Edit mapping** changes the destination for future runs. **Remove mirror** stops tracking the mirror. Both actions keep the previous GitLab project.
+- **Edit mirror** can change the destination and queue a sync. **Remove mirror** stops tracking the mirror. Both actions keep the previous GitLab project.
 
 ### See what is using disk space
 
@@ -232,11 +248,27 @@ The CLI uses `ECHO_CACHE_DIR` when set. Otherwise it stores its cache under the 
 
 The first command runs one entry. The second runs every configured entry and continues through individual failures. A run prints one JSON result per repo and exits with status 1 if any entry fails. Run the same command again to refresh a mirror.
 
-Projects are created private. Each project’s description records its source URL and must remain in place for future syncs to recognize the project. Branches and tags are force-updated and pruned, including branches and tags added directly to GitLab. GitLab branch and tag rules can reject these updates. GitLab project metadata and Git LFS objects are outside the Git transfer.
+Each entry can include optional `settings`. For example, this entry tracks two branches and skips tags.
+
+```json
+{
+  "source": "https://github.com/example/tool.git",
+  "project": "upstream/tool",
+  "settings": {
+    "mode": "selected",
+    "branches": ["main", "release/v2"],
+    "defaultBranch": "main",
+    "tags": false,
+    "visibility": "private"
+  }
+}
+```
+
+Use `all`, `default` or `selected` for `mode`. Only `selected` needs `branches`. With one selected branch, ECHO uses it as the default. The CLI uses `visibility` (`private`, `internal` or `public`) only when creating a project. It leaves existing visibility alone. Preserve the project description and the tracking database `managed.sqlite3` in `dataDir`. The CLI keeps excluded references on scope changes. Original full mirrors without a selective history still force-update and prune all branches and tags, including destination-only references.
 
 ## Use the sync engine separately
 
-Import `syncMirror(destination, mirror, dataDir)` from `src/mirror.ts` in a server-side handler or worker. Pass `{ url, token }` for the one GitLab destination and `{ source, project }` for the selected repo. The function resolves to the destination URL, project path, default branch, whether the project was created, and Git’s push output. It throws on failure. An optional fourth argument receives stage updates. Keep the token server-side and treat configured clone URLs and the GitLab instance URL as administrator inputs.
+Import `syncMirror(destination, mirror, dataDir)` from `src/mirror.ts` in a server-side handler or worker. Pass `{ url, token }` for the one GitLab destination and `{ source, project }` for the selected repo. The function resolves to the destination URL, project path, default branch, whether the project was created, and Git’s push output. It throws on failure. An optional fourth argument receives stage updates. For selective mirrors, persist the managed record provided to the sixth argument (a callback) and pass it back as the fifth argument on the next run for the same source and target. Keep the token server-side and treat configured clone URLs and the GitLab instance URL as administrator inputs.
 
 The third argument is the directory for disposable Git data. The result includes an `outcome` of `initial`, `updated` or `unchanged`. For parallel calls, pass one shared `RepositoryCache` instance as the third argument and limit concurrency with `WorkerPool` from `src/workers.ts`. Only one process can write to a cache at a time. On startup, the web and CLI entry points reconcile interrupted workspaces and the cache index. Embedded callers can use `await new RepositoryCache(dataDir).maintain()` from `src/cache.ts` before processing their queue.
 

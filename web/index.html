@@ -7,6 +7,7 @@
   <title>ECHO</title>
   <link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48" type="image/x-icon">
   <link rel="stylesheet" href="/styles.css">
+  <link rel="stylesheet" href="/editor.css">
   <script type="module" src="/app.js"></script>
 </head>
 <body>
@@ -33,6 +34,8 @@
       <div class="actions"><button class="primary">Close</button></div>
     </form>
   </dialog>
+  <div id="menu" role="listbox" hidden></div>
+  <dialog id="review" aria-labelledby="reviewtitle"></dialog>
   <dialog id="confirm" aria-labelledby="confirm-title">
     <form method="dialog">
       <div id="confirm-art"></div><h2 id="confirm-title"></h2>

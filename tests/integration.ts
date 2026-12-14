@@ -15,6 +15,8 @@ const secondTarget = join(root, 'mirrors/second.git');
 const cli = resolve(import.meta.dir, '../cli.ts');
 const basic = `Basic ${Buffer.from(`oauth2:${token}`).toString('base64')}`;
 let project: Record<string, any> | undefined;
+const selectiveTarget = join(root, 'mirrors/scoped.git');
+let scopedProject: Record<string, any> | undefined;
 let secondProject: Record<string, any> | undefined;
 let port: number;
 let creationCount = 0;
@@ -96,23 +98,33 @@ async function handler(req: Request): Promise<Response> {
   assert.equal(req.headers.get('private-token'), token);
   switch (`${req.method} ${decodeURIComponent(url.pathname)}`) {
     case 'GET /api/v4/user': return Response.json({ username: 'mirror-user' });
-    case 'GET /api/v4/groups/mirrors': return Response.json({ id: 7 });
+    case 'GET /api/v4/groups': return Response.json([{full_path:'mirrors',visibility:'internal'}]);
+    case 'GET /api/v4/groups/mirrors': return Response.json({ id: 7, visibility:'internal' });
     case 'GET /api/v4/projects/mirrors/tool': return project ? Response.json(project) : new Response(null, { status: 404 });
+    case 'GET /api/v4/projects/mirrors/scoped': return scopedProject ? Response.json(scopedProject) : new Response(null, {status:404});
+    case 'PUT /api/v4/projects/13': {
+      const body=await req.json();
+      if (body.default_branch) await runGit(['-C',selectiveTarget,'symbolic-ref','HEAD','refs/heads/'+body.default_branch]);
+      return Response.json(scopedProject={...scopedProject,...body});
+    }
     case 'GET /api/v4/projects/mirrors/second': return secondProject ? Response.json(secondProject) : new Response(null, { status: 404 });
     case 'POST /api/v4/projects': {
       const body = await req.json();
       assert.equal(body.namespace_id, 7);
-      assert.equal(body.visibility, 'private');
+      assert.equal(body.visibility, body.path==='scoped'?'internal':'private');
       assert.equal(body.initialize_with_readme, false);
-      const repo = body.path === 'second' ? secondTarget : target;
+      const repo = body.path==='scoped'?selectiveTarget:body.path === 'second' ? secondTarget : target;
       await runGit(['init', '--bare', '--initial-branch=main', repo]);
       await runGit(['-C', repo, 'config', 'http.receivepack', 'true']);
       await runGit(['-C', repo, 'config', 'receive.denyDeleteCurrent', 'refuse']);
       creationCount++;
+      if (body.path==='scoped') return Response.json(scopedProject={
+        id:13, path_with_namespace:'mirrors/scoped', description:body.description, visibility:body.visibility, archived:false,
+      });
       if (body.path === 'second') {
         return Response.json(secondProject = { id: 12, path_with_namespace: 'mirrors/second', description: body.description, archived: false });
       }
-      return Response.json(project = { id: 11, path_with_namespace: 'mirrors/tool', description: body.description, archived: false });
+      return Response.json(project = { id: 11, visibility:body.visibility, path_with_namespace: 'mirrors/tool', description: body.description, archived: false });
     }
     case 'PUT /api/v4/projects/12': {
       const body = await req.json();
@@ -121,6 +133,7 @@ async function handler(req: Request): Promise<Response> {
     }
     case 'PUT /api/v4/projects/11': {
       const body = await req.json();
+      if (body.visibility) return Response.json(project={...project,...body});
       await runGit(['-C', target, 'rev-parse', `refs/heads/${body.default_branch}`]);
       await runGit(['-C', target, 'symbolic-ref', 'HEAD', `refs/heads/${body.default_branch}`]);
       return Response.json(project = { ...project, ...body });
@@ -518,11 +531,109 @@ try {
     await api(`/mirrors/${mirror.id}/sync`, 'POST', undefined, 202);
     assert.equal((await finished('synced')).strategy,'unchanged');
     console.log('Passed forced restart, cached inventory, historical metrics, token recovery and retry.');
+
+    const mapping = '/mirrors/'+mirror.id;
+    const config = () => api(mapping+'/config');
+    const sourceUrl = base+'/source.git';
+    assert.deepEqual(await api('/discover','POST',{source:sourceUrl}),{branches:['next'],branch:'next',tags:1});
+    await api('/discover','POST',{source:'https://secret@example.org/repo.git'},400);
+    assert.equal((await api('/namespaces'))[1].path,'mirrors');
+    const defaults = {namespace:'mirrors',auto:true,mode:'default',tags:false,visibility:'internal'};
+    await api('/defaults','POST',{...defaults,visibility:'public'},400);
+    await api('/defaults','POST',defaults);
+    assert.deepEqual((await api('/state')).defaults,defaults);
+    const previous=await config();
+    assert.equal(previous.settings.mode,'all');
+    assert.equal(previous.visibility,'private');
+    const update = async (settings:object, options={}, status=202) => {
+      const {revision,visibility}=await config();
+      return api(mapping,'PATCH',{settings,revision,previousVisibility:visibility,project:'mirrors/tool',...options},status);
+    };
+    const narrow={mode:'selected',branches:['next'],tags:false,visibility:'internal'};
+    await update(narrow,{},400);
+    await update({...narrow,branches:['missing']},{consent:true},400);
+    await update(narrow,{consent:true,remove:['refs/tags/v1'],typed:'wrong'},400);
+    await update(narrow,{consent:true});
+    await finished('synced');
+    assert.equal(project!.visibility,'internal');
+    assert.ok((await refs()).includes('refs/tags/v1'),'excluded refs kept by default');
+    await update(narrow,{revision:previous.revision},409);
+    await runGit(['-C',target,'branch','local-only','next']);
+    await git('-c','user.name=Fixture','-c','user.email=fixture@example.com','commit','--allow-empty','-m','Unselected');
+    await git('push',source,'HEAD:refs/heads/experimental');
+    const excluded=(await git('rev-parse','HEAD')).stdout.trim();
+    await git('checkout','next~1','--detach');
+    await git('-c','user.name=Fixture','-c','user.email=fixture@example.com','commit','--allow-empty','-m','Selected');
+    await git('push','--force',source,'HEAD:refs/heads/next');
+    await api(mapping+'/sync','POST',undefined,202);
+    await finished('synced');
+    const local=join(webCache,(await cached(webCache))[0]);
+    assert.equal((await runGit(['-C',local,'for-each-ref','--format=%(refname)'])).stdout.trim(),'refs/heads/next');
+    await assert.rejects(runGit(['-C',local,'cat-file','-e',excluded]));
+    assert.ok(!(await refs()).includes('refs/heads/experimental'));
+    const packs=[fetches,pushes];
+    await api(mapping+'/sync','POST',undefined,202);
+    await finished('synced');
+    assert.deepEqual([fetches,pushes],packs);
+    await update({mode:'all',tags:true,visibility:'internal'});
+    await finished('synced');
+    const remove=(await config()).refs.filter((r:string)=>r!=='refs/heads/next');
+    assert.equal(remove.length,2);
+    await api('/cache/clear','POST',{});
+    await update({mode:'default',tags:false},{remove,typed:'mirrors/tool'});
+    await finished('synced');
+    assert.deepEqual(await refs(),['refs/heads/local-only','refs/heads/next']);
+    assert.equal(project!.visibility,'private');
+    await runGit(['-C',target,'branch','-D','local-only']);
+    await update({mode:'default',tags:true});
+    await finished('synced');
+    console.log('Passed discovery, defaults, edit review, visibility, scoped fetch, confirmed pruning and unrelated branch preservation.');
     await api(`/mirrors/${mirror.id}`, 'DELETE');
     assert.deepEqual(await cached(webCache), []);
     assert.equal((await api('/state')).mirrors.length, 0);
     assert.equal((await api('/runs')).runs[0].mirror_id, null);
     assert.deepEqual(await refs(), ['refs/heads/next', 'refs/tags/v1']);
+    const draft = {source:sourceUrl,project:'mirrors/scoped',settings:narrow,consent:true};
+    await api('/check','POST',{project:'mirrors/tool'},409);
+    await api('/mirrors','POST',{...draft,project:'mirrors/tool'},409);
+    await api('/mirrors','POST',{...draft,consent:false},400);
+    await api('/mirrors','POST',{...draft,settings:{...narrow,visibility:'public'}},400);
+    await api('/check','POST',{project:draft.project});
+    const added=await api('/mirrors','POST',draft,202);
+    mirror.id=added.id;
+    await finished('synced');
+    assert.equal(scopedProject!.visibility,'internal');
+    const scopedRefs=async()=> (await runGit(['-C',selectiveTarget,'for-each-ref','--format=%(refname)'])).stdout.trim();
+    assert.equal(await scopedRefs(),'refs/heads/next');
+    await runGit(['-C',source,'symbolic-ref','HEAD','refs/heads/experimental']);
+    await git('push',source,':next');
+    await api('/mirrors/'+added.id+'/sync','POST',{},202);
+    assert.match((await finished('failed')).error,/Selected branch missing/);
+    assert.equal(await scopedRefs(),'refs/heads/next');
+    const scopedMapping='/mirrors/'+added.id;
+    const current=await api(scopedMapping+'/config');
+    const follow={project:draft.project,settings:{...narrow,mode:'default'},revision:current.revision,previousVisibility:'internal'};
+    scopedProject!.visibility='private';
+    await api(scopedMapping,'PATCH',follow,409);
+    scopedProject!.visibility='internal';
+    await api(scopedMapping,'PATCH',follow,202);
+    await finished('synced');
+    assert.equal(scopedProject!.default_branch,'experimental');
+    assert.equal(await scopedRefs(),'refs/heads/experimental\nrefs/heads/next');
+    await git('push',source,'HEAD:refs/heads/returned');
+    await runGit(['-C',source,'symbolic-ref','HEAD','refs/heads/returned']);
+    await api(scopedMapping+'/sync','POST',{},202);
+    await finished('synced');
+    assert.equal(scopedProject!.default_branch,'returned');
+    assert.equal(await scopedRefs(),'refs/heads/experimental\nrefs/heads/next\nrefs/heads/returned');
+    await api(scopedMapping,'DELETE');
+    await writeFile(cfg,JSON.stringify({gitlabUrl:base,mirrors:[{
+      source:sourceUrl,project:draft.project,settings:{mode:'selected',branches:['returned'],tags:false}
+    }]}));
+    assert.equal((await sync()).outcome,'unchanged');
+    assert.equal(scopedProject!.visibility,'internal');
+    console.log('Passed changing default branches, external visibility changes and CLI scoped sync.');
+    console.log('Passed scoped creation, path conflicts, namespace limits, and missing branch recovery safeguards.');
     const html = await (await fetch(webUrl)).text();
     assert.match(html, /ECHO/);
     assert.match(html, /data-nav="storage"[\s\S]*data-nav="destination"/);

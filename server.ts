@@ -1,3 +1,5 @@
+import { editor, sample, RequestError } from './src/editor';
+import { settings, plan } from './src/scope';
 import { adminAccess, AdminError } from './src/admin';
 import { accessPolicy, allowDestination } from './src/access';
 import { demoState, simulateSync, demoInventory } from './src/demo';
@@ -68,6 +70,8 @@ function cacheSummary() {
 
 const assets = new Map([
   ['/', Bun.file(join(import.meta.dir, 'web', 'index.html'))],
+  ['/editor.js', Bun.file(join(import.meta.dir,'web','editor.js'))],
+  ['/editor.css', Bun.file(join(import.meta.dir,'web','editor.css'))],
   ['/app.js', Bun.file(join(import.meta.dir, 'web', 'app.js'))],
   ['/styles.css', Bun.file(join(import.meta.dir, 'web', 'styles.css'))],
   ['/favicon.ico', Bun.file(join(import.meta.dir, 'web', 'favicon.ico'), { type: 'image/x-icon' })],
@@ -80,10 +84,6 @@ const headers = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
 };
-
-class RequestError extends Error {
-  constructor(message: string, readonly status = 400) { super(message); }
-}
 
 function sessionResponse(cookie: string) {
   return Response.json({ ok: true }, { headers: { ...headers, 'Set-Cookie': cookie } });
@@ -140,12 +140,17 @@ function enqueue(mirror: Mirror, target: GitLabDestination) {
       await cacheTail;
       state.stage(id, null);
       const onStage = (stage: string) => state.stage(id, stage);
-      const result = cache ? await syncMirror(target, mirror, cache, onStage) : await simulateSync(onStage);
+      const result = cache ? await syncMirror(target, mirror, cache, onStage, state.managed(mirror.id),
+        (managed,visibility)=>state.record(mirror.id,managed,visibility)) : {...await simulateSync(onStage),digest:null};
+      if (demo) {
+        const config=settings(mirror.settings);
+        state.record(mirror.id,{projectId:mirror.id,refs:[...plan(config,sample()).refs]},config.visibility);
+      }
       state.finish(id, { projectUrl: result.projectUrl, output: result.pushOutput.slice(0, 8000) });
-      if ('digest' in result) {
+      if (result.digest!==null) {
         try {
           state.storage.observe(mirror.id, result.digest);
-          state.storage.transfer(id, 'transfer' in result ? result.transfer :
+          state.storage.transfer(id, result.transfer ??
             { strategy: result.outcome === 'unchanged' ? 'unchanged' : 'default', source: 0, read: 0, write: 0 });
         } catch (error) {
           console.error('Could not record transfer statistics:', (error as Error).message);
@@ -169,6 +174,12 @@ function cleanup() {
   return maintainCache().catch(error => console.error('Cache cleanup failed:', error.message));
 }
 
+function editorError(error:unknown) {
+  if (error instanceof RequestError) return error;
+  const message=error instanceof Error ? error.message : 'Check the source URL and GitLab access.';
+  return new RequestError(message.replaceAll(destination().token,'***').slice(0,600));
+}
+
 async function api(request: Request, url: URL) {
   const { pathname: path, searchParams } = url;
   const { method } = request;
@@ -188,6 +199,31 @@ async function api(request: Request, url: URL) {
     if (method === 'POST' && path === '/api/session/password') {
       return sessionResponse(await admin.update(request, await body(request), false));
     }
+  }
+  const configPath=path.match(/^\/api\/mirrors\/(\d+)\/config$/);
+  if (configPath || ['/api/discover','/api/check','/api/namespaces','/api/defaults'].includes(path)) {
+    const actions=editor(state,destination(),demo);
+    try {
+      if (method==='GET' && configPath) return json(await actions.config(Number(configPath[1])));
+      if (method==='GET' && path==='/api/namespaces') return json(await actions.namespaces());
+      if (method==='POST') {
+        const input=await body(request);
+        if (path==='/api/discover') return json(await actions.discover(parsedUrl(input.source,'public clone URL').href,request.signal));
+        if (path==='/api/check') {
+          await actions.available(projectPath(input.project));
+          return json({available:true});
+        }
+        if (path==='/api/defaults') {
+          const {mode,tags,visibility}=settings(input,true);
+          const namespace=field(input.namespace,'namespace',500);
+          validateProjectPath(namespace+'/project');
+          if (typeof input.auto!=='boolean') throw new RequestError('Choose an auto-fill preference.');
+          await actions.allowed(namespace+'/project',visibility);
+          state.saveDefaults({namespace,mode,visibility,tags,auto:input.auto});
+          return json(state.defaults());
+        }
+      }
+    } catch(error) { throw editorError(error); }
   }
   const single = path.match(/^\/api\/cache\/(\d+)\/clear$/);
   if (method === 'POST' && single) {
@@ -228,7 +264,7 @@ async function api(request: Request, url: URL) {
     }
     if (path === '/api/state') {
       const now = Date.now();
-      return json({ demo, admin: Boolean(admin), destination: state.publicDestination(), mirrors: state.dashboard(now), cache: cacheSummary(), now });
+      return json({ demo, admin: Boolean(admin), destination: state.publicDestination(), defaults:state.defaults(), mirrors: state.dashboard(now), cache: cacheSummary(), now });
     }
     if (path === '/api/runs') {
       const id = searchParams.has('mirror') ? Number(searchParams.get('mirror')) : null;
@@ -280,8 +316,15 @@ async function api(request: Request, url: URL) {
     const target = destination();
     const source = parsedUrl(input.source, 'public clone URL').href;
     const project = projectPath(input.project);
-    const id = state.addMirror({ source, project });
-    enqueue({ id, source, project }, target);
+    let draft;
+    if (input.settings!==undefined) {
+      try { draft=await editor(state,target,demo).prepare(input,source,project,request.signal); }
+      catch(error) { throw editorError(error); }
+      projectPath(project);
+      if (destination().url!==target.url) throw new RequestError('Destination changed.',409);
+    }
+    const id = state.addMirror({ source, project, settings:draft?.next },draft?.managed);
+    enqueue(state.mirror(id)!, target);
     return json({ id }, 202);
   }
 
@@ -305,6 +348,18 @@ async function api(request: Request, url: URL) {
       const input = method === 'PATCH' ? await body(request) : null;
       if (!state.mirror(id)) throw new RequestError('Mirror not found.', 404);
       if (busy.has(id)) throw new RequestError('Wait for the current sync to finish first.', 409);
+      if (input && input.settings!==undefined) {
+        const target=destination();
+        const project=projectPath(input.project,id);
+        let draft;
+        try { draft=await editor(state,target,demo).prepare(input,mirror.source,project,request.signal,id); }
+        catch(error) { throw editorError(error); }
+        if (busy.has(id) || !state.mirror(id)) throw new RequestError('Mirror unavailable. Refresh and retry.',409);
+        state.configure(id,projectPath(project,id),draft.next,draft.managed,draft.visibility);
+        cleanupPending=true;
+        enqueue(state.mirror(id)!,target);
+        return json({id},202);
+      }
       if (input) state.editMirror(id, projectPath(input.project, id));
       else state.removeMirror(id);
       if (busy.size) cleanupPending = true;
@@ -316,7 +371,7 @@ async function api(request: Request, url: URL) {
 }
 
 const server = Bun.serve({
-  hostname, port, maxRequestBodySize: 16_384,
+  hostname, port, idleTimeout: 120, maxRequestBodySize: 2_097_152,
   async fetch(request) {
     const url = new URL(request.url);
     if (request.method === 'GET' && url.pathname === '/healthz') return json({ ok: true });

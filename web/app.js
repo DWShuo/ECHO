@@ -1,3 +1,4 @@
+import { mount, resetEditor, openMenu } from './editor.js';
 const app = document.querySelector('#app');
 const notice = document.querySelector('#notice');
 const dialog = document.querySelector('#confirm');
@@ -44,9 +45,9 @@ function flash(message, error = false) {
   noticeTimer = setTimeout(() => { notice.hidden = true; }, error ? 10_000 : 4200);
 }
 
-async function api(path, method = 'GET', data) {
+async function api(path, method = 'GET', data, signal) {
   const response = await fetch(`/api${path}`, {
-    method,
+    method, signal,
     ...(data === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }),
   });
   const payload = await response.json();
@@ -77,9 +78,7 @@ function search(placeholder, value) {
 }
 
 function selectFilter(name, label, items, value) {
-  return `<select aria-label="${label}" data-filter="${name}">
-    ${items.map(([key, text]) => `<option value="${e(key)}" ${key === value ? 'selected' : ''}>${e(text)}</option>`).join('')}
-  </select>`;
+  return `<button class="filter-select" aria-label="${label}" data-filter="${name}" aria-haspopup="listbox" aria-expanded="false" aria-controls="menu" value="${e(value)}" data-items="${e(JSON.stringify(items))}">${e((items.find(([k])=>k===value)||items[0])[1])}</button>`;
 }
 
 let selectedMirror = null;
@@ -115,8 +114,13 @@ function syncButton(m, compact = false) {
 }
 function syncSummary(output) {
   const first = output?.split('\n')[0];
-  return ['Already up to date.', 'Initial synchronization.', 'Changes synchronized.', 'Default branch updated.'].includes(first)
-    ? first : 'Branches and tags synced.';
+  return ['Visibility updated.', 'Already up to date.', 'Initial synchronization.', 'Changes synchronized.', 'Default branch updated.'].includes(first)
+    ? first : 'Sync complete.';
+}
+function scopeLabel(m,detail=false) {
+  const s=m.settings;
+  const branches=s.mode==='selected'?(detail?s.branches.join(', ')+' · default '+s.defaultBranch:s.branches.length+' selected'):s.mode==='all'?'All branches':'Default branch';
+  return e(branches+' · '+(s.tags?'Tags on':'Tags off')+' · '+(m.visibility||'Requested '+s.visibility));
 }
 function summary(m) {
   const log = m.started_at ? `${stamp(m.started_at)} Sync started<br>
@@ -124,7 +128,7 @@ function summary(m) {
     ${m.finished_at ? stamp(m.finished_at) : ''} <span class="${m.error ? 'red' : active(m) ? 'gold' : 'green'}">${e(m.error || (active(m) ? states[m.status] : syncSummary(m.result)))}</span>` : 'Ready for the first sync.';
   return `<section class="summary panel ${activityClass(m)}"><div><a class="flex" href="#detail/${m.id}">
     ${cartridge(m.id,true)}<div class="ident"><div class="flex"><span class="gold">${e(provider(m.source))}</span><span class="end">${pill(m.status)}</span></div>
-    <div class="name">${e(repoName(m.source))}</div>→ ${e(m.project)}</div></a></div>
+    <div class="name">${e(repoName(m.source))}</div>→ ${e(m.project)}<br><small>${scopeLabel(m)}</small></div></a></div>
     <div class="log">${log}</div>${syncButton(m)}</section>`;
 }
 const transferStages = new Set(['Fetch source', 'Push branches and tags', 'Rebuild from GitLab', 'Rebuild from source']);
@@ -307,7 +311,7 @@ function runDetail(run) {
     return `<div class="prop"><span>${e(stage)}</span><span class="${done?'green':state==='Failed'?'red':'gold'}">${state}</span></div>`;
   });
   return (active(run) ? `<div class="progress" aria-label="${states[run.status]}">${stages.map((_,i)=>`<i class="${i<=current?'lit':''}"></i>`).join('')}</div>` : '') +
-    steps.join('') + runStats(run) + (run.error ? `<pre class="note red">${e(run.error)}</pre>` : '') +
+    (run.scope ? '<p class="muted">'+e(run.scope)+'</p>' : '') + steps.join('') + runStats(run) + (run.error ? `<pre class="note red">${e(run.error)}</pre>` : '') +
     (run.output ? `<details><summary>Sync output</summary><pre>${e(run.output)}</pre></details>` : '');
 }
 function detailView(m) {
@@ -317,12 +321,13 @@ function detailView(m) {
   return header(active(m)?'Sync in progress':'Mirror inspector','<a href="#mirrors">← Mirrors</a>',serial(m.id)) +
     `<div class="panel flex ${activityClass(m)}">${cartridge(m.id)}<div class="ident">${sourceName(m)}<br><small>${e(m.source)}</small></div>
     <span class="gold">→</span><a class="ident" ${snapshot.demo ? 'href="#destination"' : `href="${e(linkToProject(m.project))}" target="_blank" rel="noopener"`}>${e(m.project)} ↗<br><small>${e(hostname(snapshot.destination.url))}</small></a>${pill(m.status)}</div>
+    <div class="muted scope-label">${scopeLabel(m,true)}</div>
     <div class="runs"><section class="panel"><h2>Recent runs</h2>
     ${runs.slice(0,8).map(r=>`<button class="run ${r===run?'selected':''}" data-action="select-run" data-id="${r.id}">${stamp(r.started_at)}${pill(r.status)}</button>`).join('')||'No runs yet.'}
     <div class="finder">${search('Find a mirror',term)}${term ? matches.map(r=>`<a class="run" href="#detail/${r.id}">${e(repoName(r.source))}</a>`).join('') || 'No matches.' : ''}</div></section>
     <section class="panel"><h2>Run log ${run ? ' / '+e(fullTime(run.started_at)) : ''}</h2>${run && run.project!==m.project ? 'Previous path · '+e(run.project):''}${runDetail(run)}</section></div>
-    <div class="actions">${button('Remove mirror','remove',{id:m.id,disabled:active(m)})}<a class="button" href="#edit/${m.id}">Edit mapping</a>${syncButton(m)}</div>` +
-    keys([['Back','#mirrors'],['Edit mapping','#edit/'+m.id],['Remove','remove',m.id,active(m)],[m.status==='failed'?'Retry':'Sync','sync',m.id,active(m)]]);
+    <div class="actions">${button('Remove mirror','remove',{id:m.id,disabled:active(m)})}<a class="button" href="#edit/${m.id}">Edit mirror</a>${syncButton(m)}</div>` +
+    keys([['Back','#mirrors'],['Edit mirror','#edit/'+m.id],['Remove','remove',m.id,active(m)],[m.status==='failed'?'Retry':'Sync','sync',m.id,active(m)]]);
 }
 function activityView() {
   const f = filters.activity;
@@ -352,48 +357,34 @@ function properties(rows) {
   return `<dl class="properties">${rows.map(([name, value]) => `<div><dt>${e(name)}</dt><dd ${name==="Project" ? 'id="preview"' : ""}>${e(value)}</dd></div>`).join('')}</dl>`;
 }
 
-function formFooter(cancel, label) {
-  return `<div class="actions form-footer"><a class="button" href="${cancel}">Cancel</a><button class="primary" type="submit">${label}</button></div>`;
-}
-
+const editorPanel='<div id="editor" aria-live="off">Loading GitLab settings…</div>';
 function mappingView(mirror = null) {
-  const title = mirror ? 'Edit mapping' : 'Add mirror';
-  const cancel = mirror ? `#detail/${mirror.id}` : '#mirrors';
-  return header(title, `<a class="back" href="${cancel}">← ${mirror ? e(repoName(mirror.source)) : 'All mirrors'}</a>`) +
-    `<form class="mapping" data-form="${mirror ? 'edit' : 'add'}" data-id="${mirror?.id ?? ''}">
-      <div class="split panel"><section><h2>01 / Repository mapping</h2>
-        ${field('Public clone URL', 'source', { type: 'url', value: mirror?.source, placeholder: 'https://github.com/owner/project.git', readonly: Boolean(mirror) })}
-        ${field('GitLab project path', 'project', { value: mirror?.project, placeholder: 'upstream/project' })}
-      </section><section><h2>02 / ${mirror ? 'Path change' : 'Mirror summary'}</h2>
-        <div class="flow">${mirror ? cartridge(mirror.id) : tape}<div class="wire"></div><span class="module">GITLAB</span></div>
-        ${mirror ? properties([['Current project', mirror.project], ['Project', mirror.project]]) : properties([['Destination', hostname(snapshot.destination.url)], ['Project', '—'], ['Copies', 'Branches and tags'], ['New project', 'Private']])}
-      </section></div>
-      <p class="note">${mirror ? 'Future syncs use the new path. The previous GitLab project is kept.' : 'Sync can overwrite or remove destination branches and tags.'}</p>
-      <p class="form-result" role="status" hidden></p>${formFooter(cancel, mirror ? 'Save changes' : 'Create and sync')}
-    </form>` + keys([['Help','#help'],['Cancel',cancel],[mirror?'Save changes':'Create and sync','submit']]);
+  const cancel = mirror ? '#detail/'+mirror.id : '#mirrors';
+  return header(mirror?'Edit mirror':'Add mirror', '<a href="'+cancel+'">← Back</a>') +
+    editorPanel + keys([['Cancel',cancel],[mirror?'Review':'Create','review']]);
 }
 
 function destinationView() {
   const configured = snapshot.destination;
   if (snapshot.demo) return header('Demo destination', '', 'Local simulation') +
-    `<section class="panel"><h2>Connection details</h2>
+    `<section class="panel"><h2>01 / Connection details</h2>
     ${properties([['Instance', hostname(configured.url)], ['Account', configured.account], ['Mirrors', snapshot.mirrors.length]])}
     <p class="note">All syncs are simulated. Changes last until the demo server restarts. No credentials are needed.</p></section>` +
-    keys([['Mirrors','#mirrors'],['Add mirror','#add'],['Activity','#activity']]);
+    editorPanel + keys([['Mirrors','#mirrors'],['Save defaults','review']]);
   return header(configured ? 'GitLab destination' : 'Connect GitLab') + `<form data-form="destination">
     <div class="split panel"><section><h2>01 / Connection</h2>
       ${field('GitLab instance URL', 'url', { type: 'url', value: configured?.url, placeholder: 'https://gitlab.example.com', readonly: Boolean(configured && snapshot.mirrors.length) })}
       ${configured ? '<div class="token-state"><span>Personal access token</span><div class="masked" aria-label="Token saved">••••••••••••••••</div><button type="button" class="text-button" data-action="replace-token">Replace token</button></div>' : ''}
       ${field(configured ? 'New personal access token' : 'Personal access token', 'token', { type: 'password', placeholder: 'Enter access token', required: !configured, hidden: Boolean(configured) })}
       <p class="muted">Required scopes <code>api</code>, <code>write_repository</code></p>
-    </section><section><h2>02 / ${configured ? 'Connection status' : 'After connecting'}</h2>
+    </section><section><h2>${configured ? 'Connection status' : '02 / After connecting'}</h2>
       <div class="flow">${tape}<div class="wire"></div><span class="module">GITLAB</span></div>
       ${configured ? properties([['Status', 'Connected'], ['Instance', hostname(configured.url)], ['Account', configured.account]]) : '<ol class="onboarding"><li>Add a public clone URL</li><li>Choose a GitLab project path</li><li>Run the first sync</li></ol>'}
     </section></div>
     <p class="form-result" role="status" hidden></p><div class="actions form-footer">
       ${configured ? '<button type="button" data-action="test-connection">Test connection</button>' : ''}
       <button type="submit" class="primary">${configured ? 'Save changes' : 'Connect GitLab'}</button>
-    </div></form>` + keys([['Help','#help'],...(configured ? [['Test connection','test-connection']] : []),[configured?'Save changes':'Connect GitLab','submit']]);
+    </div></form>` + (configured?editorPanel:'') + keys([['Help','#help'],...(configured ? [['Save defaults','review'],['Test connection','test-connection']] : []),[configured?'Save changes':'Connect GitLab','submit']]);
 }
 
 function passwordView(mode) {
@@ -425,6 +416,7 @@ function passwordView(mode) {
 }
 
 function showAccess(setup) {
+  resetEditor();
   loadVersion++;
   snapshot = { destination: null, mirrors: [] };
   runs = [];
@@ -466,7 +458,10 @@ function render() {
   };
   app.dataset.view = view;
   const scroll = app.querySelector('#table')?.scrollTop ?? 0;
+  resetEditor();
   app.innerHTML = content[view]();
+  const editor=app.querySelector('#editor');
+  if (editor) mount(editor,view,snapshot,current,api,flash);
   if (app.querySelector('#table')) app.querySelector('#table').scrollTop = scroll;
   app.setAttribute('aria-busy', 'false');
   if (focused) {
@@ -575,17 +570,6 @@ async function submit(form, test = false) {
         }
         break;
       }
-      case 'add': {
-        const { id } = await api('/mirrors', 'POST', data);
-        location.hash = `#detail/${id}`;
-        flash('Mirror added. First sync queued.');
-        break;
-      }
-      case 'edit':
-        await api(`/mirrors/${form.dataset.id}`, 'PATCH', { project: data.project });
-        location.hash = `#detail/${form.dataset.id}`;
-        flash('Mapping saved.');
-        break;
     }
   } catch (error) { setError(form, error.message); }
   finally {
@@ -597,6 +581,7 @@ async function submit(form, test = false) {
 async function act(action, id, button) {
   const mirror = snapshot.mirrors.find((item) => item.id === id);
   switch (action) {
+    case 'review': app.querySelector('#submit')?.click();return;
     case 'storage-pick':
       storageId=id;
       render();
@@ -666,6 +651,11 @@ async function act(action, id, button) {
 }
 
 app.addEventListener('click', (event) => {
+  const picker=event.target.closest('.filter-select');
+  if (picker) {
+    const items=JSON.parse(picker.dataset.items);
+    return openMenu(picker,items,picker.value,i=>{picker.value=items[i][0];updateFilter(picker)});
+  }
   const button = event.target.closest('[data-action]');
   if (!button && !event.target.closest('a')) {
     const row = event.target.closest('[data-pick]');
@@ -692,12 +682,7 @@ function updateFilter(input) {
 }
 app.addEventListener('input', (event) => {
   if (event.target.type === 'search') updateFilter(event.target);
-  if (event.target.name === 'project') {
-    const preview = app.querySelector('#preview');
-    if (preview) preview.textContent = event.target.value || '—';
-  }
 });
-app.addEventListener('change', (event) => { if (event.target.matches('select[data-filter]')) updateFilter(event.target); });
 
 window.addEventListener('hashchange', () => {
   if (route().view === 'detail') selectedMirror = route().id;
@@ -751,7 +736,7 @@ setInterval(async () => {
   const elapsedSincePoll = performance.now() - lastRefresh;
   if (offline && elapsedSincePoll < 5000) return;
   if (!offline && !snapshot.mirrors.some(active) && !(dashboard && elapsedSincePoll > 60000)) return;
-  if (document.querySelector('dialog[open]')) return;
+  if (document.querySelector('dialog[open],#menu:not([hidden])')) return;
   polling = true;
   const redraw = dashboard || ['detail','activity'].includes(view);
   const version = ++loadVersion;

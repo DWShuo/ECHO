@@ -84,8 +84,10 @@ export class RepositoryCache {
     try {
       owner.exec('PRAGMA busy_timeout = 0; BEGIN IMMEDIATE');
       db = new Database(join(this.root, 'index.sqlite'));
+      db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL');
       db.exec('CREATE TABLE IF NOT EXISTS entries (id TEXT PRIMARY KEY, bytes INTEGER, changed INTEGER, heat REAL, cost REAL, fingerprint TEXT)');
       db.exec('CREATE TABLE IF NOT EXISTS snapshots (id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL)');
+      db.exec('CREATE TABLE IF NOT EXISTS scopes (id TEXT PRIMARY KEY, scope TEXT NOT NULL)');
       return new CacheStore(this, db, owner);
     } catch (error) {
       db?.close();
@@ -144,6 +146,15 @@ class CacheStore {
     return result;
   }
 
+  async selectScope(id:string, scope:string, full:boolean) {
+    const old = this.db.query<{scope:string},[string]>('SELECT scope FROM scopes WHERE id=?').get(id);
+    if (old ? old.scope !== scope : !full) {
+      await this.remove(id, 'Scope changed');
+      this.db.run('DELETE FROM snapshots WHERE id=?', [id]);
+    }
+    if (old?.scope !== scope) this.db.run('INSERT OR REPLACE INTO scopes VALUES (?,?)',[id,scope]);
+  }
+
   snapshot(id: string) {
     return this.db.query<{ fingerprint: string }, [string]>('SELECT fingerprint FROM snapshots WHERE id=?').get(id)?.fingerprint;
   }
@@ -170,8 +181,11 @@ class CacheStore {
   async reconcile(keep?: Set<string>, retainSnapshots = false) {
     const entries = this.entries();
     if (keep && !retainSnapshots) {
-      for (const { id } of this.db.query<{id:string}, []>('SELECT id FROM snapshots').all()) {
-        if (!keep.has(id)) this.db.run('DELETE FROM snapshots WHERE id=?', [id]);
+      for (const { id } of this.db.query<{id:string}, []>('SELECT id FROM snapshots UNION SELECT id FROM scopes').all()) {
+        if (!keep.has(id)) {
+          this.db.run('DELETE FROM snapshots WHERE id=?', [id]);
+          this.db.run('DELETE FROM scopes WHERE id=?', [id]);
+        }
       }
     }
     for (const { id, bytes, changed } of entries) this.cache.inventory.set(id, { bytes, changed });

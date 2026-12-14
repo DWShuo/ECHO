@@ -5,7 +5,7 @@ type PushAuth = { username: string; token: string };
 
 export class GitCommandError extends Error {}
 
-export function runGit(args: string[], options: { credentials?: PushAuth } = {}) {
+export function runGit(args: string[], options: { credentials?: PushAuth; signal?: AbortSignal; timeout?: number } = {}) {
   const { PATH, HOME, TMPDIR, SSL_CERT_FILE, SSL_CERT_DIR, HTTPS_PROXY, HTTP_PROXY, NO_PROXY,
     https_proxy, http_proxy, no_proxy, GIT_SSL_CAINFO } = process.env;
   const env: NodeJS.ProcessEnv = {
@@ -30,7 +30,7 @@ export function runGit(args: string[], options: { credentials?: PushAuth } = {})
   const command = args[0] === '-C' ? args[2] : args[0];
   return new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
     execFile('git', [...flags, ...args], {
-      env, timeout: 3_600_000, maxBuffer: 64 * 1024 * 1024, encoding: 'utf8',
+      env, signal: options.signal, timeout: options.timeout ?? 3_600_000, maxBuffer: 64 * 1024 * 1024, encoding: 'utf8',
     }, (error, stdout, stderr) => {
       if (error) {
         const reason = error.signal || error.code || 'unknown error';

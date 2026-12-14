@@ -1,3 +1,4 @@
+import type { Visibility } from './scope';
 export interface GitLabDestination {
   url: string;
   token: string;
@@ -8,6 +9,7 @@ export interface Project {
   path_with_namespace: string;
   description: string | null;
   archived: boolean;
+  visibility?: Visibility;
   default_branch: string | null;
 }
 
@@ -59,7 +61,7 @@ export class GitLab {
     return response.json() as Promise<T>;
   }
 
-  private async findProject(path: string): Promise<Project | null> {
+  async findProject(path: string): Promise<Project | null> {
     try {
       return await this.request<Project>(`/projects/${encodeURIComponent(path)}`);
     } catch (error) {
@@ -74,26 +76,55 @@ export class GitLab {
     return username;
   }
 
-  async ensureProject(path: string, source: string): Promise<{ project: Project; created: boolean }> {
+  async namespaces() {
+    const account = await this.account();
+    const options = [{path: account, visibility: 'public' as Visibility, kind:'Personal'}];
+    for (let page=1; ; page++) {
+      const groups = await this.request<{full_path:string; visibility:Visibility; project_creation_level?:string}[]>(
+        '/groups?all_available=false&min_access_level=30&per_page=100&page='+page);
+      for (const group of groups) {
+        if (group.project_creation_level === 'noone') continue;
+        options.push({path:group.full_path, visibility:group.visibility, kind:group.full_path.includes('/')?'Subgroup':'Group'});
+      }
+      if (groups.length < 100) break;
+    }
+    return options;
+  }
+
+  async namespace(path:string) {
+    const parts = validateProjectPath(path);
+    parts.pop();
+    const namespace = parts.join('/');
+    if (namespace.toLowerCase() === (await this.account()).toLowerCase()) return null;
+    const group = await this.request<{id:number; visibility?:Visibility; project_creation_level?:string}>('/groups/'+encodeURIComponent(namespace));
+    if (group.project_creation_level === 'noone') throw new Error('Project creation is disabled for this group.');
+    return group;
+  }
+
+  async setVisibility(project:Project, visibility:Visibility) {
+    const updated = await this.request<Project>('/projects/'+project.id,'PUT',{visibility});
+    if (updated.visibility !== visibility) throw new Error('GitLab did not apply the requested visibility.');
+    project.visibility = visibility;
+  }
+
+  async ensureProject(path: string, source: string, visibility:Visibility = 'private', newOnly = false, knownId?: number): Promise<{ project: Project; created: boolean }> {
     const parts = validateProjectPath(path);
     const name = parts.pop()!;
-    const namespace = parts.join('/');
     const description = `Mirror of ${source}`;
     const existing = await this.findProject(path);
     if (existing) {
+      if (newOnly) throw new Error('GitLab project already exists. Choose an unused path.');
       verifyProject(existing, path, description);
       return { project: existing, created: false };
     }
 
-    const username = await this.account();
-    const group = namespace.toLowerCase() === username.toLowerCase()
-      ? null
-      : await this.request<{ id: number }>(`/groups/${encodeURIComponent(namespace)}`);
+    if (knownId) throw new Error('Previously synced GitLab project not found. Check access and mapping.');
+    const group = await this.namespace(path);
     const project = await this.request<Project>('/projects', 'POST', {
       name,
       path: name,
       description,
-      visibility: 'private',
+      visibility,
       initialize_with_readme: false,
       ...(group && { namespace_id: group.id }),
     });
@@ -106,7 +137,7 @@ export class GitLab {
   }
 }
 
-function verifyProject(project: Project, path: string, description: string): void {
+export function verifyProject(project: Project, path: string, description: string): void {
   if (project.path_with_namespace.toLowerCase() !== path.toLowerCase() || project.description !== description) {
     throw new Error(`GitLab project ${path} already exists and was not created for this source. Choose a dedicated project path.`);
   }

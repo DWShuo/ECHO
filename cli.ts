@@ -1,4 +1,6 @@
-import { readFile } from 'node:fs/promises';
+import { Database } from 'bun:sqlite';
+import { settings, type Managed } from './src/scope';
+import { readFile, mkdir } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { httpUrl, validateProjectPath } from './src/gitlab';
 import { RepositoryCache } from './src/cache';
@@ -28,6 +30,7 @@ async function main(): Promise<void> {
     if (typeof mirror?.source !== 'string' || typeof mirror.project !== 'string') {
       throw new Error('Each mirror requires a source URL and a GitLab project path.');
     }
+    mirror.settings = settings(mirror.settings);
     httpUrl(mirror.source);
     validateProjectPath(mirror.project);
     const key = mirror.project.toLowerCase();
@@ -37,14 +40,25 @@ async function main(): Promise<void> {
 
   const mirrors = selectedProject ? config.mirrors.filter((mirror) => mirror.project === selectedProject) : config.mirrors;
   if (!mirrors.length) throw new Error('No matching mirror in the config.');
-  const dataDir = process.env.ECHO_CACHE_DIR || resolve(dirname(file), config.dataDir ?? 'data');
+  const persistent = resolve(dirname(file), config.dataDir ?? 'data');
+  const dataDir = process.env.ECHO_CACHE_DIR || persistent;
+  await mkdir(persistent, {recursive:true, mode:0o700});
+  const db = new Database(resolve(persistent,'managed.sqlite3'));
+  db.exec('PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000');
+  db.exec('CREATE TABLE IF NOT EXISTS ownership (target TEXT PRIMARY KEY, value TEXT NOT NULL)');
   const pool = new WorkerPool();
   rebuildMode();
   const cache = new RepositoryCache(dataDir);
   await cache.maintain();
   await Promise.all(mirrors.map(mirror => pool.run(async () => {
     try {
-      const result = await syncMirror({ url: config.gitlabUrl, token }, mirror, cache);
+      const key = JSON.stringify([config.gitlabUrl,mirror.project.toLowerCase(),mirror.source]);
+      const prior = db.query<{value:string},[string]>('SELECT value FROM ownership WHERE target=?').get(key);
+      const managed:Managed = prior ? JSON.parse(prior.value) : {refs:[]};
+      const result = await syncMirror({ url: config.gitlabUrl, token }, mirror, cache, undefined, managed, next=>{
+        const value = JSON.stringify(next);
+        if (value !== prior?.value) db.run('INSERT OR REPLACE INTO ownership VALUES (?,?)',[key,value]);
+      });
       console.log(JSON.stringify({ status: 'synced', ...result }));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -52,6 +66,7 @@ async function main(): Promise<void> {
       process.exitCode = 1;
     }
   })));
+  db.close();
 }
 
 await main().catch((error) => {
