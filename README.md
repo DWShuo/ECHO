@@ -72,6 +72,19 @@ Keep the generated project description intact. ECHO uses it to verify the source
 - Select a mirror and press Enter to inspect a run. **Activity** shows runs across projects. Press F1 for keyboard shortcuts.
 - **Edit mapping** changes the destination for future runs. **Remove mirror** stops tracking the mirror. Both actions keep the previous GitLab project.
 
+### See what is using disk space
+
+Open **Storage → Overview** to find the largest local copies. Select a repository to see when ECHO last detected a source change and how it fetched the latest update. On mobile, the details expand under the selected row.
+
+![Storage overview with the selected repository and its local cache size](docs/echo-storage.png)
+
+- To free space, select **Clear** beside the size and confirm. This removes only the local copy. The GitLab project, mapping and run history stay intact. Wait for queued and active syncs to finish first.
+- **Trends** shows seven days of cache usage and the latest 30 cache events. History starts when you upgrade. The hit rate counts successful transfers that reused a local copy. Unchanged checks and default-branch-only updates are excluded.
+- **View mirror** opens the run log. Git reports rounded pack sizes for some transfers. A dash means the size is unknown.
+- **Settings** shows the active limits, rebuild mode and worker count. To change them, edit [the Compose settings](#compose-settings) in `.env` and run `docker compose up -d`.
+
+[Mobile overview](docs/echo-storage-mobile.png) · [Trends](docs/echo-trends.png) · [Mobile trends](docs/echo-trends-mobile.png) · [Upgrade notes and benchmark results](docs/storage-upgrade.md)
+
 ## Troubleshooting
 
 | Symptom | What to check |
@@ -81,6 +94,8 @@ Keep the generated project description intact. ECHO uses it to verify the source
 | ECHO requests HTTPS for GitLab | Use the HTTPS base URL or check that `ECHO_HTTP_GITLAB` matches the HTTP base URL in **Destination**. |
 | GitLab connection fails | Check the instance URL, token expiration and scopes. Use **Destination → Test connection** for a saved connection. |
 | Project creation or push fails | Inspect the failed stage. Check the namespace, project permissions, existing project description and branch or tag protections. Select **Retry** after correcting the cause. |
+| Cache is empty after a successful sync | An unchanged mirror needs no local copy. Check the size and age limits under **Storage → Settings** if you expected ECHO to keep a changed repository. |
+| Sync runs out of disk space | Check **Disk free** on the cache volume. Temporary workspaces need space beyond the retention budget. Clear unused copies or reduce `ECHO_SYNC_WORKERS` to run fewer transfers at once. |
 
 After editing `.env`, run `docker compose up -d` again to apply the changes.
 
@@ -92,6 +107,11 @@ See [the example environment file](.env.example) for a starting point.
 | --- | --- | --- |
 | `ECHO_IMAGE` | `ghcr.io/dwshuo/echo:latest` | Image to run, including the registry path and tag |
 | `ECHO_DATA_DIR` | `./data/compose` | Persistent host directory mounted at `/data` |
+| `ECHO_CACHE_DIR` | `./cache` | Dedicated host directory mounted at `/cache` |
+| `ECHO_CACHE_SIZE` | `20GB` | Retained Git data budget. Use `0` to keep no repositories or `unlimited` to disable both limits. |
+| `ECHO_CACHE_MAX_AGE` | `30d` | Expire inactive repositories after a duration such as `12h` or `30d`. Use `unlimited` to enforce only the size budget. |
+| `ECHO_CACHE_REBUILD` | `auto` | Choose where to rebuild an evicted repository. Options are `auto`, `gitlab` and `upstream`. |
+| `ECHO_SYNC_WORKERS` | `3` | Number of parallel sync jobs per process, from 1 to 32. Set to `1` for sequential runs. |
 | `ECHO_BIND` | `0.0.0.0` | Publishes ECHO on all IPv4 interfaces by default. |
 | `ECHO_PORT` | `4321` | Port to open on the Docker host |
 | `ECHO_ORIGIN` | Localhost on the published port | URL you use to open ECHO in your browser, including scheme and any nonstandard port, without a path |
@@ -118,7 +138,35 @@ To roll back, set `ECHO_IMAGE` to a compatible image tagged with a previous comm
 
 ### Storage
 
-The entrypoint prepares `/data` and starts Bun as UID 1000. The default host directory is `./data/compose`. Set `ECHO_DATA_DIR` to a dedicated directory to change it. Keep the admin password, SQLite database, token key and clones together. Stop the service before copying this directory for backup. Never share it between running instances.
+**Back up the application data.** Stop ECHO before copying `./data/compose` (mounted at `/data`). Keep the SQLite database, `token.key` and `admin.password` together. Use a separate backup for GitLab itself. The container prepares both mounts for UID 1000.
+
+**The repository cache is disposable.** Give each installation its own cache directory. Use **Admin → Clear cache** between syncs to reclaim space. This keeps your mappings, history and GitLab projects. You can also remove the cache while ECHO is stopped. ECHO recreates it automatically.
+
+Before transferring Git objects, ECHO checks the source branches and tags against GitLab. Matching references need no clone, even with an empty cache. ECHO can correct a default branch change on its own. When references differ, ECHO fetches incrementally from the source if a cached copy exists.
+
+- ECHO favors frequently changing repositories that take longer to fetch relative to their size. Unchanged checks do not extend retention. The web server also checks for expired or abandoned entries at startup and hourly when idle.
+- The budget covers retained repositories. Leave additional free space for Git operations. Temporary workspaces live on the cache volume so ECHO can retain a completed fetch without duplicating it. Even with a zero budget, a sync needs room for the repository and a small cache index.
+- **Upgrading from an earlier version?** Keep the same `ECHO_DATA_DIR` and add the new cache mount. ECHO preserves existing history and builds a fresh cache as repositories change. Previous versions stored bare repositories in `/data/clones`. ECHO leaves this legacy directory untouched. After verifying the upgrade, stop ECHO and remove the old clones if you want to reclaim that space. Exclude them from application backups.
+
+### Rebuilding an evicted repository
+
+If your GitLab server is on the LAN, ECHO can download its existing copy and fetch just the missing changes from the public source. This saves internet bandwidth at the cost of a local transfer. The public source still determines the final branches and tags.
+
+| Rebuild mode | When ECHO uses GitLab |
+| --- | --- |
+| `auto` | GitLab looks local and the source looks remote. ECHO recognizes private IPv4 addresses, localhost, loopback addresses `127.0.0.1` and `::1`, and names ending in `.lan`, `.local` or `.home.arpa`. |
+| `gitlab` | Prefer GitLab whenever its copy can be verified. Useful for an internal server with a custom DNS name. |
+| `upstream` | Always fetch missing repositories directly from the source. |
+
+ECHO keeps a small fingerprint of the last verified source URL and branch and tag IDs, even with zero retention. **Clear cache** removes repositories and keeps those fingerprints. If you remove the entire cache directory, ECHO learns them again at the next successful check.
+
+ECHO checks the GitLab project identity before syncing. A missing fingerprint, changed destination refs or failed seed transfer causes a fresh upstream fetch. An identity mismatch stops the sync. The run log shows the rebuild stages. ECHO also checks cached Git object connectivity before reuse and rebuilds when that check fails.
+
+### Tuning parallel syncs
+
+**Sync all** and CLI batches use the same worker limit. Jobs finish independently and the CLI prints results in completion order. A second request for an active project cannot start another copy. Lower the worker count if your Docker host has limited disk space or your GitLab server is busy.
+
+ECHO checks for 64 MiB of free space per active workspace before admitting another transfer. This is a minimum check. Simultaneous large fetches can require much more disk space.
 
 ## Build with GitLab CI and your own registry
 
@@ -167,7 +215,7 @@ bun run server.ts
 
 Follow the password setup instructions at [Start ECHO](#start-echo) using the local URL http://localhost:4321. Skip the Docker commands and continue with [Connect GitLab](#connect-gitlab).
 
-At-rest token encryption uses the `token.key` file in `data/web`, next to the SQLite database and above the Git clone cache. Keep those files together when backing up the app. `MIRROR_PORT` and `MIRROR_DATA_DIR` override the defaults. Run one web process per data directory.
+At-rest token encryption uses the `token.key` file in `data/web`, next to the SQLite database. The default cache for local development is `data/web-cache`. Keep those files together when backing up the app. `MIRROR_PORT` and `MIRROR_DATA_DIR` override the defaults. Run one web process per data directory.
 
 ## Run a mirror from the CLI
 
@@ -180,6 +228,8 @@ bun run cli.ts config.json upstream-mirrors/github-project
 bun run cli.ts config.json
 ```
 
+The CLI uses `ECHO_CACHE_DIR` when set. Otherwise it stores its cache under the configuration file’s `dataDir` (default `data`). Use a separate cache directory from the web console. The same size and age settings apply.
+
 The first command runs one entry. The second runs every configured entry and continues through individual failures. A run prints one JSON result per repo and exits with status 1 if any entry fails. Run the same command again to refresh a mirror.
 
 Projects are created private. Each project’s description records its source URL and must remain in place for future syncs to recognize the project. Branches and tags are force-updated and pruned, including branches and tags added directly to GitLab. GitLab branch and tag rules can reject these updates. GitLab project metadata and Git LFS objects are outside the Git transfer.
@@ -188,7 +238,7 @@ Projects are created private. Each project’s description records its source UR
 
 Import `syncMirror(destination, mirror, dataDir)` from `src/mirror.ts` in a server-side handler or worker. Pass `{ url, token }` for the one GitLab destination and `{ source, project }` for the selected repo. The function resolves to the destination URL, project path, default branch, whether the project was created, and Git’s push output. It throws on failure. An optional fourth argument receives stage updates. Keep the token server-side and treat configured clone URLs and the GitLab instance URL as administrator inputs.
 
-The worker fetches heads and tags into a bare cache, looks up or creates the project via GitLab’s API, pushes the permitted ref namespaces, and aligns the GitLab default branch with the source. Use one persistent cache directory for workers on the same host. A lock beside each cache prevents overlapping runs against the same configured target. After a crash, remove that target’s `.git.lock` file once you have confirmed its worker has stopped.
+The third argument is the directory for disposable Git data. The result includes an `outcome` of `initial`, `updated` or `unchanged`. For parallel calls, pass one shared `RepositoryCache` instance as the third argument and limit concurrency with `WorkerPool` from `src/workers.ts`. Only one process can write to a cache at a time. On startup, the web and CLI entry points reconcile interrupted workspaces and the cache index. Embedded callers can use `await new RepositoryCache(dataDir).maintain()` from `src/cache.ts` before processing their queue.
 
 ## Local demo
 

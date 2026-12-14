@@ -9,7 +9,7 @@ export function allowDestination(url: URL, exception?: string) {
 }
 
 // Only the configured Host is accepted, even on an all-interface listener.
-function privateIPv4(host: string) {
+export function privateIPv4(host: string) {
   if (!isIPv4(host)) return false;
   const [first, second] = host.split('.').map(Number);
   return first === 10 || (first === 172 && second >= 16 && second <= 31) ||

@@ -14,10 +14,11 @@ export function runGit(args: string[], options: { credentials?: PushAuth } = {})
     LC_ALL: 'C', GIT_TERMINAL_PROMPT: '0',
   };
   const flags = ['-c', 'credential.helper=', '-c', 'core.askPass=', '-c', 'http.extraHeader='];
+  if (args[2] === 'fetch') flags.push('-c', 'gc.autoDetach=false', '-c', 'maintenance.autoDetach=false');
   const auth = options.credentials;
   const secrets: string[] = [];
   if (auth) {
-    // Only the destination push receives an authorization header. Keep it out of argv.
+    // Only destination Git commands receive an authorization header. Keep it out of argv.
     const encoded = Buffer.from(auth.username + ':' + auth.token).toString('base64');
     env.ECHO_PUSH_HEADER = 'Authorization: Basic ' + encoded;
     flags.push('-c', 'http.followRedirects=false', '--config-env=http.extraHeader=ECHO_PUSH_HEADER');
@@ -40,4 +41,11 @@ export function runGit(args: string[], options: { credentials?: PushAuth } = {})
       resolve({ stdout: redact(stdout), stderr: redact(stderr) });
     });
   });
+}
+
+// Git rounds its pack progress. A missing progress line means unknown, not zero.
+export function packBytes(progress: string, direction: 'Receiving' | 'Writing') {
+  const stage = direction === 'Receiving' ? '(?:Receiving|Unpacking)' : 'Writing';
+  const match = progress.match(new RegExp('(?:^|[\\r\\n])' + stage + ' objects: +100%[^\\r\\n]*?, ([\\d.]+) (bytes|KiB|MiB|GiB|TiB)'));
+  return match ? Math.round(Number(match[1]) * 1024 ** ['bytes','KiB','MiB','GiB','TiB'].indexOf(match[2])) : null;
 }

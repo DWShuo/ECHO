@@ -1,10 +1,12 @@
 import { adminAccess, AdminError } from './src/admin';
 import { accessPolicy, allowDestination } from './src/access';
-import { demoState, simulateSync } from './src/demo';
-import { mkdir } from 'node:fs/promises';
+import { demoState, simulateSync, demoInventory } from './src/demo';
+import { mkdir, statfs } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { GitLab, httpUrl, validateProjectPath, type GitLabDestination } from './src/gitlab';
-import { syncMirror } from './src/mirror';
+import { cacheKey, RepositoryCache } from './src/cache';
+import { workerCount, WorkerPool } from './src/workers';
+import { rebuildMode, syncMirror } from './src/mirror';
 import { openState, type Mirror } from './src/state';
 
 const demo = process.argv.includes('--demo');
@@ -17,9 +19,47 @@ const authorize = accessPolicy(hostname, port, process.env.ECHO_ORIGIN);
 const admin = demo && hostname === '127.0.0.1' && !process.env.ECHO_ORIGIN
   ? null : adminAccess(dataDir, process.env.ECHO_ORIGIN?.startsWith('https:') ?? false);
 const state = demo ? demoState() : openState(dataDir);
-const pending: Array<{ id: number; mirror: Mirror; destination: GitLabDestination }> = [];
+const pool = new WorkerPool();
 const busy = new Set<number>();
-let working = false;
+let cleanupPending = false;
+rebuildMode();
+const cacheDir = resolve(process.env.ECHO_CACHE_DIR || dataDir + '-cache');
+const cache = demo ? null : new RepositoryCache(cacheDir);
+const inventory = cache?.inventory ?? demoInventory(state);
+const totalBytes = () => [...inventory.values()].reduce((sum, entry) => sum + entry.bytes, 0);
+const inventoryOwners = new Map<string, Mirror>();
+// Serialize housekeeping with the web queue, including requests arriving during cleanup.
+let cacheTail = Promise.resolve();
+function serialized<T>(task: () => Promise<T>) {
+  const next = cacheTail.then(task);
+  cacheTail = next.then(() => {}, () => {});
+  return next;
+}
+function maintainCache() {
+  const base = state.publicDestination()?.url;
+  if (!cache) return Promise.resolve();
+  return serialized(async () => {
+    const keep = new Set<string>();
+    if (base) for (const m of state.mirrors()) {
+      const key = cacheKey(base, m.project);
+      keep.add(key);
+      inventoryOwners.set(key, m);
+    }
+    await cache.maintain(keep);
+    for (const key of inventoryOwners.keys()) if (!keep.has(key)) inventoryOwners.delete(key);
+    state.storage.prune(Date.now());
+  });
+}
+if (cache) {
+  await maintainCache();
+  state.storage.record(totalBytes(), 0, 'Baseline');
+  cache.onChange = (key, delta, reason) => {
+    state.storage.record(totalBytes(), delta, reason, inventoryOwners.get(key));
+  };
+  setInterval(() => {
+    if (!busy.size) maintainCache().catch(error => console.error('Cache maintenance failed:', error.message));
+  }, 3600_000).unref();
+}
 
 const assets = new Map([
   ['/', Bun.file(join(import.meta.dir, 'web', 'index.html'))],
@@ -87,33 +127,40 @@ function destination() {
 function enqueue(mirror: Mirror, target: GitLabDestination) {
   if (busy.has(mirror.id)) return null;
   const id = state.queue(mirror);
-  pending.push({ id, mirror, destination: target });
+  inventoryOwners.set(cacheKey(target.url, mirror.project), mirror);
   busy.add(mirror.id);
+  void pool.run(async () => {
+    try {
+      await cacheTail;
+      state.stage(id, null);
+      const onStage = (stage: string) => state.stage(id, stage);
+      const result = cache ? await syncMirror(target, mirror, cache, onStage) : await simulateSync(onStage);
+      state.finish(id, { projectUrl: result.projectUrl, output: result.pushOutput.slice(0, 8000) });
+      if ('digest' in result) {
+        try {
+          state.storage.observe(mirror.id, result.digest);
+          state.storage.transfer(id, 'transfer' in result ? result.transfer :
+            { strategy: result.outcome === 'unchanged' ? 'unchanged' : 'default', source: 0, read: 0, write: 0 });
+        } catch (error) {
+          console.error('Could not record transfer statistics:', (error as Error).message);
+        }
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'The sync failed.';
+      state.finish(id, { error: message.replaceAll(target.token, '***').slice(0, 2000) });
+    } finally {
+      busy.delete(mirror.id);
+      if (!busy.size && cleanupPending) {
+        cleanupPending = false;
+        await cleanup();
+      }
+    }
+  });
   return id;
 }
 
-async function drain() {
-  if (working) return;
-  working = true;
-  try {
-    for (let job = pending.shift(); job; job = pending.shift()) {
-      const { id, mirror, destination: target } = job;
-      try {
-        state.stage(id, null);
-        const onStage = (stage: string) => state.stage(id, stage);
-        const result = demo ? await simulateSync(onStage)
-          : await syncMirror(target, mirror, join(dataDir, 'clones'), onStage);
-        state.finish(id, { projectUrl: result.projectUrl, output: result.pushOutput.slice(0, 8000) });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : 'The sync failed.';
-        state.finish(id, { error: message.replaceAll(target.token, '***').slice(0, 2000) });
-      } finally {
-        busy.delete(mirror.id);
-      }
-    }
-  } finally {
-    working = false;
-  }
+function cleanup() {
+  return maintainCache().catch(error => console.error('Cache cleanup failed:', error.message));
 }
 
 async function api(request: Request, url: URL) {
@@ -136,7 +183,43 @@ async function api(request: Request, url: URL) {
       return sessionResponse(await admin.update(request, await body(request), false));
     }
   }
+  const single = path.match(/^\/api\/cache\/(\d+)\/clear$/);
+  if (method === 'POST' && single) {
+    const mirror = state.mirror(Number(single[1]));
+    const base = state.publicDestination()?.url;
+    if (!mirror || !base) throw new RequestError('Unknown mirror.', 404);
+    if (busy.size) throw new RequestError('Wait for queued syncs to finish before clearing the cache.', 409);
+    const key = cacheKey(base, mirror.project);
+    if (cache) await serialized(() => cache.clearOne(key));
+    else {
+      const bytes = inventory.get(key)?.bytes || 0;
+      inventory.delete(key);
+      if (bytes) state.storage.record(totalBytes(), -bytes, 'Cleared', mirror);
+    }
+    return json({ok:true});
+  }
+  if (method === 'POST' && path === '/api/cache/clear') {
+    if (!cache) throw new RequestError('Cache unavailable in demo mode.', 403);
+    if (busy.size) throw new RequestError('Wait for queued syncs to finish before clearing the cache.', 409);
+    await serialized(() => cache.clearRepositories());
+    return json({ ok: true });
+  }
   if (method === 'GET') {
+    if (path === '/api/storage') {
+      const disk = cache ? await statfs(cache.root) : null;
+      const now = Date.now();
+      const base = state.publicDestination()?.url;
+      const { latest, ...history } = state.storage.report(now);
+      const strategies = new Map(latest.map(t => [t.id, t.strategy]));
+      const changes = state.storage.changes();
+      const items = state.mirrors().map(m => {
+        const entry = base && inventory.get(cacheKey(base, m.project));
+        return { id: m.id, bytes: entry ? entry.bytes : 0, changed: changes.get(m.id), strategy: strategies.get(m.id) };
+      });
+      return json({ ...history, items, now, used: totalBytes(), free: disk ? disk.bavail * disk.bsize : 184e9,
+        limit: cache ? cache.policy.bytes : 20e9, age: cache ? cache.policy.age : 30 * 86400000,
+        workers: workerCount(), mode: rebuildMode() });
+    }
     if (path === '/api/state') {
       const now = Date.now();
       return json({ demo, admin: Boolean(admin), destination: state.publicDestination(), mirrors: state.dashboard(now), now });
@@ -193,14 +276,12 @@ async function api(request: Request, url: URL) {
     const project = projectPath(input.project);
     const id = state.addMirror({ source, project });
     enqueue({ id, source, project }, target);
-    void drain();
     return json({ id }, 202);
   }
 
   if (method === 'POST' && path === '/api/sync') {
     const target = destination();
     const ids = state.mirrors().map((mirror) => enqueue(mirror, target)).filter((id) => id !== null);
-    void drain();
     return json({ ids }, 202);
   }
 
@@ -212,7 +293,6 @@ async function api(request: Request, url: URL) {
     if (method === 'POST' && match[2]) {
       const run = enqueue(mirror, destination());
       if (!run) throw new RequestError('This mirror already has a sync queued or running.', 409);
-      void drain();
       return json({ id: run }, 202);
     }
     if (!match[2] && (method === 'DELETE' || method === 'PATCH')) {
@@ -221,6 +301,8 @@ async function api(request: Request, url: URL) {
       if (busy.has(id)) throw new RequestError('Wait for the current sync to finish first.', 409);
       if (input) state.editMirror(id, projectPath(input.project, id));
       else state.removeMirror(id);
+      if (busy.size) cleanupPending = true;
+      else await cleanup();
       return json({ id });
     }
   }

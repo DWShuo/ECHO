@@ -1,5 +1,6 @@
+import { randomBytes } from 'node:crypto';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Database } from 'bun:sqlite';
@@ -17,6 +18,11 @@ let project: Record<string, any> | undefined;
 let secondProject: Record<string, any> | undefined;
 let port: number;
 let creationCount = 0;
+let fetches = 0, pushes = 0;
+let outage = '';
+let failSeed = false, seedRequests = 0;
+let sourceBytes = 0, seedBytes = 0, delayMbps = 0;
+let pauseSource: Promise<void> | undefined;
 
 async function serveGit(req: Request, url: URL): Promise<Response> {
   if (url.pathname.startsWith('/mirrors/') && req.headers.get('authorization') !== basic) {
@@ -25,7 +31,18 @@ async function serveGit(req: Request, url: URL): Promise<Response> {
   if (!url.pathname.startsWith('/mirrors/')) {
     assert.equal(req.headers.get('authorization'), null, 'Public sources must receive no destination credentials');
   }
+  if (url.pathname.startsWith('/source.git/')) await pauseSource;
   const bytes = await req.arrayBuffer();
+  if (url.pathname.endsWith('/git-receive-pack')) pushes++;
+  const transfer = url.pathname.endsWith('/git-upload-pack') && /command=fetch|want [0-9a-f]+/.test(Buffer.from(bytes).toString());
+  const fromGitLab = url.pathname.startsWith('/mirrors/');
+  if (transfer) {
+    fetches++;
+    if (fromGitLab) {
+      seedRequests++;
+      if (failSeed) return new Response('Seed unavailable', {status:503});
+    }
+  }
   const backend = Bun.spawn(['git', 'http-backend'], {
     env: {
       ...process.env,
@@ -55,11 +72,26 @@ async function serveGit(req: Request, url: URL): Promise<Response> {
     if (line.slice(0, separator).toLowerCase() === 'status') status = parseInt(line.slice(separator + 1), 10);
     else headers.append(line.slice(0, separator), line.slice(separator + 1).trim());
   }
+  if (transfer) {
+    const count = buffer.length - end - 4;
+    if (fromGitLab) seedBytes += count;
+    else {
+      sourceBytes += count;
+      if (delayMbps) await Bun.sleep(count * 8 / (delayMbps * 1000));
+    }
+  }
   return new Response(buffer.subarray(end + 4), { status, headers });
 }
 
 async function handler(req: Request): Promise<Response> {
   const url = new URL(req.url);
+  if (outage && url.pathname.startsWith(outage)) return new Response('Unavailable',{status:503});
+  if (process.env.ECHO_SCALE === '1') {
+    const alias = decodeURIComponent(url.pathname).match(/^\/api\/v4\/projects\/mirrors\/bench(\d+)$/);
+    if (alias && req.method === 'GET' && req.headers.get('private-token') === token)
+      return Response.json({...project, path_with_namespace: 'mirrors/bench' + alias[1]});
+    url.pathname = url.pathname.replace(/^\/mirrors\/bench\d+\.git\//, '/mirrors/tool.git/');
+  }
   if (!url.pathname.startsWith('/api/v4/')) return serveGit(req, url);
   assert.equal(req.headers.get('private-token'), token);
   switch (`${req.method} ${decodeURIComponent(url.pathname)}`) {
@@ -101,6 +133,7 @@ const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: handler });
 port = server.port!;
 try {
   const base = `http://127.0.0.1:${port}`;
+  const env = { ...process.env, ECHO_SYNC_WORKERS: '2', ECHO_CACHE_REBUILD: 'gitlab', ECHO_CACHE_DIR: '', ECHO_CACHE_SIZE: '20GB', ECHO_CACHE_MAX_AGE: '30d', ECHO_ORIGIN: '', MIRROR_HOST: '127.0.0.1' };
   const cfg = join(root, 'config.json');
   await writeFile(cfg, JSON.stringify({ gitlabUrl: base, mirrors: [{ source: `${base}/source.git`, project: 'mirrors/tool' }] }));
   const git = (...args: string[]) => runGit(['-C', checkout, ...args]);
@@ -111,8 +144,8 @@ try {
   await git('tag', 'v1');
   await git('push', source, 'main', 'old', 'v1', 'main:refs/pull/7/head');
 
-  async function sync(expectedCode = 0) {
-    const proc = Bun.spawn(['bun', 'run', cli, cfg], { env: { ...process.env, GITLAB_TOKEN: token }, stderr: 'pipe' });
+  async function sync(expectedCode = 0, size = '20GB', mode = 'gitlab') {
+    const proc = Bun.spawn(['bun', 'run', cli, cfg], { env: { ...env, GITLAB_TOKEN: token, ECHO_CACHE_SIZE: size, ECHO_CACHE_REBUILD: mode }, stderr: 'pipe' });
     const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
     assert.equal(code, expectedCode, stdout + stderr);
     assert.ok(!(stdout + stderr).includes(token));
@@ -125,7 +158,34 @@ try {
   assert.equal(first.created, true);
   assert.equal(first.defaultBranch, 'main');
   assert.deepEqual(await refs(), ['refs/heads/main', 'refs/heads/old', 'refs/tags/v1']);
-  assert.equal((await sync()).created, false);
+  assert.equal(first.outcome, 'initial');
+  assert.ok(fetches > 0 && pushes > 0);
+  const before = [fetches, pushes];
+  if (process.env.ECHO_SCALE === '1') {
+    const scale = join(root,'scale.json');
+    for (const count of [10,100,500,1000]) {
+      const mirrors = Array.from({length:count}, (_,n)=>({source:base+'/source.git', project:'mirrors/bench'+n}));
+      await writeFile(scale,JSON.stringify({gitlabUrl:base,mirrors}));
+      for (const workers of [1,3]) {
+        const start = performance.now();
+        const batch = Bun.spawn(['bun','run',cli,scale], {env:{...env,GITLAB_TOKEN:token,ECHO_SYNC_WORKERS:String(workers)},stderr:'pipe'});
+        const [out,err,code] = await Promise.all([new Response(batch.stdout).text(),new Response(batch.stderr).text(),batch.exited]);
+        assert.equal(code,0,err);
+        assert.equal(out.trim().split('\n').filter(line=>JSON.parse(line).outcome==='unchanged').length,count);
+        assert.deepEqual([fetches,pushes],before);
+        const usage = batch.resourceUsage()!;
+        console.log(JSON.stringify({count,workers,ms:Math.round(performance.now()-start),rss:usage.maxRSS,cpu:usage.cpuTime},(_,v)=>typeof v==='bigint'?Number(v):v));
+      }
+    }
+  }
+  assert.equal((await sync()).outcome, 'unchanged');
+  await runGit(['-C', source, 'symbolic-ref', 'HEAD', 'refs/heads/old']);
+  assert.equal((await sync()).defaultBranch, 'old');
+  assert.equal(project!.default_branch, 'old');
+  await runGit(['-C', source, 'symbolic-ref', 'HEAD', 'refs/heads/main']);
+  assert.equal((await sync()).defaultBranch, 'main');
+  assert.deepEqual([fetches, pushes], before, 'No pack transfers for equal refs or default-only changes');
+  console.log('Passed no-transfer checks and default-only changes.');
   assert.equal(creationCount, 1);
 
   await git('checkout', '-b', 'next');
@@ -141,6 +201,86 @@ try {
     (await runGit(['-C', target, 'show-ref', '--hash', 'refs/tags/v1'])).stdout,
   );
 
+  // Rewrite the default branch without moving the tag. Restore it after verifying the forced update.
+  await git('push', '--force', source, 'HEAD~1:refs/heads/next');
+  assert.equal((await sync()).outcome, 'updated');
+  assert.equal((await runGit(['-C', target, 'rev-parse', 'next'])).stdout, (await git('rev-parse','HEAD~1')).stdout);
+  await git('push', source, 'next');
+  assert.equal((await sync()).outcome, 'updated');
+  const cliCache = join(root, 'data', 'echo-v1');
+  const cached = async (dir: string) => (await readdir(dir)).filter(name => name.endsWith('.git'));
+  assert.equal((await cached(cliCache)).length, 1);
+  await git('-c','user.name=Fixture','-c','user.email=fixture@example.com','tag','-a','release','-m','Release');
+  await git('push',source,'release');
+  assert.equal((await sync(0, '0')).strategy, 'gitlab');
+  assert.equal(seedRequests,1);
+  assert.deepEqual(await cached(cliCache), []);
+  const unchanged = [fetches,pushes];
+  assert.equal((await sync()).outcome, 'unchanged');
+  assert.deepEqual([fetches,pushes], unchanged);
+  assert.deepEqual(await cached(cliCache), []);
+  await git('push',source,':release');
+  await runGit(['-C',target,'branch','destination-only']);
+  assert.equal((await sync()).strategy, 'upstream');
+  assert.equal(seedRequests,1,'Never seed a diverged destination');
+  assert.deepEqual(await refs(), ['refs/heads/next','refs/tags/v1']);
+  async function advance(message: string) {
+    await git('-c','user.name=Fixture','-c','user.email=fixture@example.com','commit','--allow-empty','-m',message);
+    await git('push',source,'next');
+  }
+  await advance('Increment');
+  assert.equal((await sync()).strategy,'incremental');
+  const path = join(cliCache,(await cached(cliCache))[0]);
+  await rm(join(path,'objects'), {recursive:true});
+  await advance('Recover');
+  assert.equal((await sync()).strategy,'gitlab');
+  failSeed = true;
+  await advance('Failed seed');
+  assert.equal((await sync(0,'0')).strategy,'upstream');
+  assert.equal(seedRequests,3);
+  failSeed = false;
+  assert.equal((await runGit(['-C',target,'rev-parse','next'])).stdout,(await git('rev-parse','next')).stdout);
+  console.log('Passed verified seed, warm fetch, divergence, damaged workspace and failed seed fallback.');
+  for (outage of ['/api/v4/projects/', '/source.git/']) {
+    const priorPushes = pushes;
+    assert.match((await sync(1)).error,/503/);
+    assert.equal(pushes,priorPushes);
+  }
+  outage = '';
+  assert.equal((await sync()).outcome,'unchanged');
+  console.log('Passed upstream and GitLab outage recovery.');
+  if (process.env.ECHO_BENCHMARK === '1') {
+    await writeFile(join(checkout,'payload'), randomBytes(8 * 1024 * 1024));
+    await git('add','payload');
+    await advance('Benchmark fixture');
+    await sync(0,'0','upstream');
+    for (const rate of [0, 50]) {
+      delayMbps = rate;
+      for (let trial = 1; trial <= 3; trial++) {
+        for (const mode of ['upstream','gitlab']) {
+          await advance('Trial ' + trial + mode);
+          sourceBytes = seedBytes = 0;
+          const start = performance.now();
+          const result = await sync(0,'0',mode);
+          const ms = Math.round(performance.now() - start);
+          assert.equal(result.strategy,mode);
+          console.log(JSON.stringify({rate,trial,mode,sourceBytes,seedBytes,ms}));
+        }
+      }
+    }
+    delayMbps = 0;
+  }
+  if (process.env.ECHO_LARGE === '1') {
+    await writeFile(join(checkout,'large'), randomBytes(64 * 1024 * 1024));
+    await git('add','large');
+    await advance('64 MiB fixture');
+    const start = performance.now();
+    const large = await sync(0,'10MB','upstream');
+    assert.equal(large.outcome,'updated');
+    assert.deepEqual(await cached(cliCache),[]);
+    console.log('Oversized sync',Math.round(performance.now()-start),'ms',large.transfer);
+  }
+  console.log('Passed annotated tags, tag deletion, destination drift and zero retention.');
   project!.description = 'Unrelated project';
   assert.match((await sync(1)).error, /already exists/);
   assert.deepEqual(await refs(), ['refs/heads/next', 'refs/tags/v1']);
@@ -149,7 +289,7 @@ try {
     { source: `${base}/source.git`, project: 'mirrors/tool' },
     { source: `${base}/alternate/source.git`, project: 'mirrors/second' },
   ] }));
-  const batch = Bun.spawn(['bun', 'run', cli, cfg], { env: { ...process.env, GITLAB_TOKEN: token }, stderr: 'pipe' });
+  const batch = Bun.spawn(['bun', 'run', cli, cfg], { env: { ...env, GITLAB_TOKEN: token }, stderr: 'pipe' });
   const [out, err, exitCode] = await Promise.all([new Response(batch.stdout).text(), new Response(batch.stderr).text(), batch.exited]);
   assert.equal(exitCode, 1, out + err);
   assert.equal(JSON.parse(err).project, 'mirrors/tool');
@@ -164,13 +304,24 @@ try {
   probe.stop(true);
   const webUrl = `http://127.0.0.1:${webPort}`;
   const webData = join(root, 'web-data');
+  // Open a database with the original schema and preserve pre-upgrade history.
+  await Bun.write(join(webData, 'clones', 'README'), 'unrelated');
+  const old = new Database(join(webData, 'mirror.sqlite3'));
+  old.exec(`CREATE TABLE runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, mirror_id INTEGER REFERENCES mirrors(id) ON DELETE SET NULL,
+    source TEXT NOT NULL, project TEXT NOT NULL, status TEXT NOT NULL, stage TEXT,
+    started_at TEXT NOT NULL, finished_at TEXT, error TEXT, output TEXT, project_url TEXT
+  );
+  INSERT INTO runs(source, project, status, started_at) VALUES ('legacy','old/project','synced','2020-01-01')`);
+  old.close();
   const appDir = resolve(import.meta.dir, '..');
-  const web = Bun.spawn(['bun', 'run', 'server.ts'], {
+  const startWeb = () => Bun.spawn(['bun', 'run', 'server.ts'], {
     cwd: appDir,
-    env: { ...process.env, MIRROR_PORT: String(webPort), MIRROR_DATA_DIR: webData },
+    env: { ...env, MIRROR_PORT: String(webPort), MIRROR_DATA_DIR: webData },
     stdout: 'inherit', stderr: 'inherit',
   });
 
+  let web = startWeb();
   let cookie = '';
   async function api(path: string, method = 'GET', data?: object, expectedStatus = 200, origin = webUrl) {
     const response = await fetch(`${webUrl}/api${path}`, {
@@ -191,11 +342,18 @@ try {
       try { assert.equal((await api('/state','GET',undefined,401)).setup,true); break; }
       catch (error) { if (check >= 30) throw error; await Bun.sleep(100); }
     }
+    await api('/storage','GET',undefined,401);
+    await api('/cache/1/clear','POST',{},401);
+    await api('/cache/clear','POST',{},401);
     const password = 'first-password';
     const setup = { password, confirm: password };
     await api('/session/setup', 'POST', setup, 403, 'http://untrusted.example');
     await api('/session/setup', 'POST', { ...setup, confirm: 'typo' }, 400);
     await api('/session/setup', 'POST', setup);
+    const legacy = (await api('/runs')).runs[0];
+    assert.equal(legacy.project,'old/project');
+    assert.equal(legacy.steps,null);
+    assert.equal(await readFile(join(webData,'clones','README'),'utf8'),'unrelated');
     const original = cookie;
     await api('/session/setup', 'POST', setup, 409);
     const change = { current: password, password: 'new-password', confirm: 'new-password' };
@@ -225,27 +383,133 @@ try {
     db.close();
 
     project!.description = `Mirror of ${base}/source.git`;
+    let releaseSource!: () => void;
+    pauseSource = new Promise<void>(resolve => { releaseSource = resolve; });
     const mirror = await api('/mirrors', 'POST', { source: `${base}/source.git`, project: 'mirrors/tool' }, 202);
+    try {
+      await api('/cache/clear','POST',{},409);
+      await api(`/cache/${mirror.id}/clear`,'POST',{},409);
+      await api(`/mirrors/${mirror.id}/sync`, 'POST', undefined, 409);
+      const other = await api('/mirrors', 'POST', { source: `${base}/alternate/source.git`, project:'mirrors/second' },202);
+      for (let attempt = 0; ; attempt++) {
+        const {mirrors} = await api('/state');
+        if (mirrors.find((m:any)=>m.id===other.id).status === 'synced') break;
+        if (attempt > 60) throw new Error('Second worker stalled');
+        await Bun.sleep(50);
+      }
+      await api(`/mirrors/${other.id}`,'DELETE');
+      console.log('Passed concurrent web jobs and duplicate rejection.');
+    }
+    finally { releaseSource(); }
     await api('/mirrors', 'POST', { source: `${base}/source.git`, project: 'MIRRORS/TOOL' }, 409);
     async function finished(status: string) {
       for (let check = 0; ; check++) {
         const { runs } = await api(`/runs?mirror=${mirror.id}`);
         if (runs[0]?.status === status) return runs[0];
-        if (check >= 60) throw new Error(`Expected ${status}: ${JSON.stringify(runs)}`);
+        if (check >= 300) throw new Error(`Expected ${status}: ${JSON.stringify(runs)}`);
         await Bun.sleep(50);
       }
     }
-    assert.equal((await finished('synced')).stage, 'Push branches and tags');
+    assert.equal((await finished('synced')).output, 'Already up to date.');
     assert.equal((await api('/state')).mirrors[0].status, 'synced');
 
+    const webCache = webData + '-cache/echo-v1';
+    assert.deepEqual(await cached(webCache), []);
+    async function triggerUpdate() {
+      await runGit(['-C',target,'tag','extra']);
+      await api(`/mirrors/${mirror.id}/sync`, 'POST', undefined, 202);
+      const run = await finished('synced');
+      assert.match(run.output,/Changes synchronized/);
+      assert.match(run.steps,/Fetch source/);
+      assert.equal((await cached(webCache)).length,1);
+    }
+    await triggerUpdate();
+    await api('/cache/clear','POST',{},403,'http://untrusted.example');
+    await api('/cache/clear','POST',{});
+    assert.deepEqual(await cached(webCache), []);
+    assert.equal((await api('/state')).mirrors.length,1);
+    await triggerUpdate();
+    const index = new Database(join(webCache, 'index.sqlite'), { readonly: true });
+    const activity = () => index.query('SELECT changed, heat FROM entries').get();
+    const prior = activity();
+    await triggerUpdate();
+    assert.deepEqual(activity(), prior, 'Destination drift alone cannot refresh cache age or frequency');
+    index.close();
     project!.description = 'Unrelated project';
     await api(`/mirrors/${mirror.id}/sync`, 'POST', undefined, 202);
     const failure = await finished('failed');
     assert.equal(failure.stage, 'Find GitLab project');
     assert.match(failure.error, /already exists/);
     await api(`/mirrors/${mirror.id}`, 'PATCH', { project: 'mirrors/other' });
+    assert.deepEqual(await cached(webCache), []);
     assert.equal((await api('/state')).mirrors[0].status, null);
+    project!.description = `Mirror of ${base}/source.git`;
+    await api(`/mirrors/${mirror.id}`, 'PATCH', {project:'mirrors/tool'});
+    await triggerUpdate();
+    const another = await api('/mirrors', 'POST', {source:`${base}/alternate/source.git`,project:'mirrors/second'},202);
+    async function waitAll() {
+      for (let attempt = 0; attempt < 350; attempt++) {
+        const {mirrors} = await api('/state');
+        if (mirrors.every((m:any) => m.status === 'synced')) return;
+        await Bun.sleep(50);
+      }
+      throw new Error('Sync all failed to complete');
+    }
+    await waitAll();
+    await api('/cache/clear','POST',{});
+    await advance('Sync all from two verified GitLab projects');
+    const seedsBefore = seedRequests;
+    assert.equal((await api('/sync','POST',{},202)).ids.length,2);
+    await waitAll();
+    assert.equal(seedRequests,seedsBefore + 2);
+    assert.equal((await cached(webCache)).length,2);
+    for (const repo of [target,secondTarget]) {
+      assert.equal((await runGit(['-C',repo,'rev-parse','next'])).stdout,(await git('rev-parse','next')).stdout);
+    }
+    const storage = await api('/storage');
+    assert.equal(storage.items.length,2);
+    assert.ok(storage.used > 0 && storage.free > 0);
+    assert.equal(storage.used, storage.items.reduce((sum:number,row:any)=>sum+row.bytes,0));
+    assert.ok(storage.stats.hits > 0 && storage.stats.attempts > storage.stats.hits);
+    assert.ok(storage.items.every((row:any)=>row.strategy==='gitlab' && row.changed));
+    assert.equal(storage.workers,2);
+    assert.equal(storage.limit,20e9);
+    assert.equal(storage.samples.at(-1).total,storage.used);
+    await api('/cache/999/clear','POST',{},404);
+    await api(`/cache/${another.id}/clear`,'POST',{},403,'http://untrusted.example');
+    await api(`/cache/${another.id}/clear`,'POST',{});
+    const afterClear = await api('/storage');
+    assert.equal(afterClear.used,storage.items.find((m:any)=>m.id===mirror.id).bytes);
+    assert.equal(afterClear.events[0].reason,'Cleared');
+    assert.equal(afterClear.items.length,2);
+    assert.ok((await api(`/runs?mirror=${another.id}`)).runs[0].strategy === 'gitlab');
+    await api(`/mirrors/${another.id}`, 'DELETE');
+    assert.equal((await cached(webCache)).length,1);
+    console.log('Passed Sync all with two verified GitLab rebuilds after manual eviction.');
+
+    // Interrupt a running job and reopen its original database and cache.
+    pauseSource = new Promise<void>(resolve => { releaseSource = resolve; });
+    await api(`/mirrors/${mirror.id}/sync`, 'POST', undefined, 202);
+    await finished('syncing');
+    web.kill('SIGKILL');
+    await web.exited;
+    releaseSource();
+    web = startWeb();
+    for (let i=0; ; i++) {
+      try { assert.equal((await api('/state','GET',undefined,401)).setup,false); break; }
+      catch (error) { if (i>=40) throw error; await Bun.sleep(50); }
+    }
+    await api('/session/login','POST',{password:change.password});
+    assert.match((await finished('failed')).error,/stopped/);
+    const restored = await api('/storage');
+    assert.equal(restored.used,afterClear.used);
+    assert.deepEqual(restored.stats,afterClear.stats);
+    assert.equal(restored.events[0].reason,'Cleared');
+    await api(`/mirrors/${mirror.id}/sync`, 'POST', undefined, 202);
+    assert.equal((await finished('synced')).strategy,'unchanged');
+    console.log('Passed forced restart, cached inventory, historical metrics, token recovery and retry.');
     await api(`/mirrors/${mirror.id}`, 'DELETE');
+    assert.deepEqual(await cached(webCache), []);
     assert.equal((await api('/state')).mirrors.length, 0);
     assert.equal((await api('/runs')).runs[0].mirror_id, null);
     assert.deepEqual(await refs(), ['refs/heads/next', 'refs/tags/v1']);

@@ -16,6 +16,7 @@
       <a href="#mirrors" data-nav="mirrors">Mirrors</a>
       <a href="#activity" data-nav="activity">Activity</a>
       <a href="#destination" data-nav="destination">Destination</a>
+      <a href="#storage" data-nav="storage">Storage</a>
       <a href="#admin" data-nav="admin">Admin</a>
     </nav>
     <a class="connection end" id="connection" href="#destination">Checking destination</a>
@@ -23,6 +24,14 @@
   <main id="app" aria-busy="true"><p>Opening ECHO…</p></main>
   </div>
   <p id="notice" class="notice" role="status" hidden></p>
+  <dialog id="storage-settings" aria-labelledby="storage-title">
+    <form method="dialog">
+      <h2 id="storage-title">Storage settings</h2><div id="settings-body"></div>
+      <p>To change these settings, edit ECHO_CACHE_SIZE, ECHO_CACHE_MAX_AGE, ECHO_CACHE_REBUILD or ECHO_SYNC_WORKERS in .env and recreate the container.</p>
+      <p>Hit rate counts successful transfers that reused a local repository. Unchanged checks and default branch updates are excluded.</p>
+      <div class="actions"><button class="primary">Close</button></div>
+    </form>
+  </dialog>
   <dialog id="confirm" aria-labelledby="confirm-title">
     <form method="dialog">
       <div id="confirm-art"></div><h2 id="confirm-title"></h2>

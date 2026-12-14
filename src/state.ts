@@ -1,3 +1,4 @@
+import { storageHistory } from './storage';
 import { Database } from 'bun:sqlite';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -13,6 +14,11 @@ export interface Run {
   project: string;
   status: 'queued' | 'syncing' | 'synced' | 'failed';
   stage: string | null;
+  steps: string | null;
+  strategy: string | null;
+  upstream_bytes: number | null;
+  read_bytes: number | null;
+  write_bytes: number | null;
   started_at: string;
   finished_at: string | null;
   error: string | null;
@@ -54,6 +60,10 @@ export function openState(dir: string | null) {
     CREATE INDEX IF NOT EXISTS runs_timeline ON runs(mirror_id, project, started_at DESC);
   `);
 
+  if (!db.query("SELECT 1 FROM pragma_table_info('runs') WHERE name='steps'").get()) {
+    db.exec('ALTER TABLE runs ADD COLUMN steps TEXT');
+  }
+
   function encrypt(token: string): string {
     const iv = randomBytes(12);
     const cipher = createCipheriv('aes-256-gcm', key, iv);
@@ -69,6 +79,7 @@ export function openState(dir: string | null) {
   }
 
   return {
+    storage: storageHistory(db),
     interruptRuns() {
       db.run(`UPDATE runs SET status = 'failed', error = 'The server stopped before this sync finished.',
         finished_at = ? WHERE status IN ('queued', 'syncing')`, [new Date().toISOString()]);
@@ -87,7 +98,7 @@ export function openState(dir: string | null) {
     },
     mirrors() {
       return db.query<Mirror & { last_run_id: number | null; status: Run['status'] | null; started_at: string | null; error: string | null }, []>(`
-        SELECT m.*, r.id AS last_run_id, r.status, r.started_at, r.finished_at, r.stage, r.error FROM mirrors m LEFT JOIN runs r ON r.id = (
+        SELECT m.*, r.id AS last_run_id, r.status, r.started_at, r.finished_at, r.stage, r.error, substr(r.output, 1, 48) AS result FROM mirrors m LEFT JOIN runs r ON r.id = (
           SELECT id FROM runs WHERE mirror_id = m.id AND project = m.project ORDER BY id DESC LIMIT 1
         ) ORDER BY m.id
       `).all();
@@ -117,15 +128,16 @@ export function openState(dir: string | null) {
     },
     runs(mirrorId: number | null, offset = 0) {
       return mirrorId === null
-        ? db.query<Run, [number]>('SELECT * FROM runs ORDER BY id DESC LIMIT 101 OFFSET ?').all(offset)
-        : db.query<Run, [number, number]>('SELECT * FROM runs WHERE mirror_id = ? ORDER BY id DESC LIMIT 101 OFFSET ?').all(mirrorId, offset);
+        ? db.query<Run, [number]>('SELECT r.*,t.strategy,t.source AS upstream_bytes,t.read AS read_bytes,t.write AS write_bytes FROM runs r LEFT JOIN transfers t ON t.run=r.id ORDER BY r.id DESC LIMIT 101 OFFSET ?').all(offset)
+        : db.query<Run, [number, number]>('SELECT r.*,t.strategy,t.source AS upstream_bytes,t.read AS read_bytes,t.write AS write_bytes FROM runs r LEFT JOIN transfers t ON t.run=r.id WHERE mirror_id = ? ORDER BY r.id DESC LIMIT 101 OFFSET ?').all(mirrorId, offset);
     },
     queue(mirror: Mirror, startedAt = new Date().toISOString()) {
       return Number(db.run(`INSERT INTO runs (mirror_id, source, project, status, started_at) VALUES (?, ?, ?, 'queued', ?)`,
         [mirror.id, mirror.source, mirror.project, startedAt]).lastInsertRowid);
     },
     stage(id: number, stage: string | null) {
-      db.run("UPDATE runs SET status = 'syncing', stage = ? WHERE id = ?", [stage, id]);
+      db.run(`UPDATE runs SET status = 'syncing', stage = ?,
+        steps = CASE WHEN ? IS NULL THEN NULL ELSE coalesce(steps || '|', '') || ? END WHERE id = ?`, [stage, stage, stage, id]);
     },
     finish(id: number, result: { projectUrl: string; output: string } | { error: string }, finishedAt = new Date().toISOString()) {
       const success = 'projectUrl' in result;

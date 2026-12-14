@@ -1,7 +1,9 @@
 import { readFile } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
 import { httpUrl, validateProjectPath } from './src/gitlab';
-import { syncMirror, type MirrorInput } from './src/mirror';
+import { RepositoryCache } from './src/cache';
+import { WorkerPool } from './src/workers';
+import { rebuildMode, syncMirror, type MirrorInput } from './src/mirror';
 
 interface Config {
   gitlabUrl: string;
@@ -35,17 +37,21 @@ async function main(): Promise<void> {
 
   const mirrors = selectedProject ? config.mirrors.filter((mirror) => mirror.project === selectedProject) : config.mirrors;
   if (!mirrors.length) throw new Error('No matching mirror in the config.');
-  const dataDir = resolve(dirname(file), config.dataDir ?? 'data');
-  for (const mirror of mirrors) {
+  const dataDir = process.env.ECHO_CACHE_DIR || resolve(dirname(file), config.dataDir ?? 'data');
+  const pool = new WorkerPool();
+  rebuildMode();
+  const cache = new RepositoryCache(dataDir);
+  await cache.maintain();
+  await Promise.all(mirrors.map(mirror => pool.run(async () => {
     try {
-      const result = await syncMirror({ url: config.gitlabUrl, token }, mirror, dataDir);
+      const result = await syncMirror({ url: config.gitlabUrl, token }, mirror, cache);
       console.log(JSON.stringify({ status: 'synced', ...result }));
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.error(JSON.stringify({ status: 'failed', project: mirror.project, error: message }));
       process.exitCode = 1;
     }
-  }
+  })));
 }
 
 await main().catch((error) => {

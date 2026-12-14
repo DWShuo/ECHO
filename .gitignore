@@ -1,5 +1,7 @@
 config.json
 data/
+cache/
+**/echo-v1/
 .env
 .env.*
 !.env.example

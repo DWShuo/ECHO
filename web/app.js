@@ -1,9 +1,10 @@
 const app = document.querySelector('#app');
 const notice = document.querySelector('#notice');
 const dialog = document.querySelector('#confirm');
-const stages = ['Fetch source', 'Find GitLab project', 'Push branches and tags'];
+const legacyStages = ['Fetch source', 'Find GitLab project', 'Push branches and tags'];
 const states = { queued: 'Queued', syncing: 'Syncing', synced: 'Synced', failed: 'Failed', pending: 'Ready' };
 const filters = {
+  storage: { search:'', status:'', order:'desc' },
   mirrors: { search: '', source: '', status: '' },
   detail: { search: '' },
   activity: { search: '', status: '' },
@@ -31,7 +32,7 @@ const stamp = (value) => value ? `<time datetime="${e(value)}" title="${e(fullTi
 
 function route() {
   const [view, raw] = location.hash.slice(1).split('/');
-  return { view: ['mirrors', 'detail', 'add', 'edit', 'activity', 'destination', 'help', 'admin'].includes(view) ? view : 'mirrors', id: Number(raw) };
+  return { view: ['mirrors', 'detail', 'add', 'edit', 'activity', 'storage', 'destination', 'help', 'admin'].includes(view) ? view : 'mirrors', id: Number(raw) };
 }
 
 function flash(message, error = false) {
@@ -49,7 +50,7 @@ async function api(path, method = 'GET', data) {
   });
   const payload = await response.json();
   if (response.status === 401 && typeof payload.setup === 'boolean') {
-    showAccess(payload.setup);
+    if (!app.querySelector('.credentials') || snapshot.admin) showAccess(payload.setup);
     throw new Error('Sign in to continue.');
   }
   if (!response.ok) throw new Error(payload.error ?? 'Request failed.');
@@ -96,7 +97,7 @@ function keys(items) {
     return `<button data-action="${target}" data-id="${id ?? ''}" ${disabled ? 'disabled' : ''}>${text}</button>`;
   }).join('') + '</footer>';
 }
-const commands = [['Add mirror','#add'],['Sync all','sync-all'],['Activity','#activity'],['Destination','#destination'],['Help','#help']];
+const commands = [['Add mirror','#add'],['Sync all','sync-all'],['Activity','#activity'],['Storage','#storage'],['Destination','#destination'],['Help','#help']];
 function timeline(m) {
   const marks = m.history.map(run => {
     const x = 2 + 96 * Math.min(1, Math.max(0, 1 - (snapshot.now - Date.parse(run.started_at)) / 86400000));
@@ -111,10 +112,15 @@ function syncButton(m, compact = false) {
   const label = active(m) ? states[m.status] : m.status === 'failed' ? (compact ? 'Retry' : 'Retry sync') : (compact ? 'Sync' : 'Sync now');
   return button(compact ? '[ '+label+' ]' : label, 'sync', { id:m.id, primary:!compact, disabled:active(m) });
 }
+function syncSummary(output) {
+  const first = output?.split('\n')[0];
+  return ['Already up to date.', 'Initial synchronization.', 'Changes synchronized.', 'Default branch updated.'].includes(first)
+    ? first : 'Branches and tags synced.';
+}
 function summary(m) {
   const log = m.started_at ? `${stamp(m.started_at)} Sync started<br>
     ${e(m.stage || states[m.status])}<br>
-    ${m.finished_at ? stamp(m.finished_at) : ''} <span class="${m.error ? 'red' : active(m) ? 'gold' : 'green'}">${e(m.error || (active(m) ? states[m.status] : 'Branches and tags synced.'))}</span>` : 'Ready for the first sync.';
+    ${m.finished_at ? stamp(m.finished_at) : ''} <span class="${m.error ? 'red' : active(m) ? 'gold' : 'green'}">${e(m.error || (active(m) ? states[m.status] : syncSummary(m.result)))}</span>` : 'Ready for the first sync.';
   return `<section class="summary panel"><div><a class="flex" href="#detail/${m.id}">
     ${cartridge(m.id,true)}<div class="ident"><div class="flex"><span class="gold">${e(provider(m.source))}</span><span class="end">${pill(m.status)}</span></div>
     <div class="name">${e(repoName(m.source))}</div>→ ${e(m.project)}</div></a></div>
@@ -148,17 +154,139 @@ function mirrorsView() {
     [chosen?.status==='failed'?'Retry':'Sync','sync',selectedMirror,!chosen||active(chosen)],['Sync all','sync-all',null,snapshot.mirrors.every(active)]]);
 }
 
+let storage, storageId = null;
+const strategyLabel = key => ({
+  upstream:'Upstream fetch', gitlab:'GitLab rebuild', incremental:'Incremental',
+  unchanged:'Already up to date', default:'Default branch only',
+})[key] ?? '—';
+function bytes(n) {
+  if (n == null) return '—';
+  const unit = Math.min(5, Math.floor(Math.log10(Math.max(n,1))/3));
+  return Number((n / 1000**unit).toFixed(1)) + ' ' + ['B','KB','MB','GB','TB','PB'][unit];
+}
+function elapsed(ms) {
+  return ms >= 86400000 ? Math.floor(ms/86400000)+' d' : ms >= 3600000 ? Math.floor(ms/3600000)+' h'
+    : ms >= 60000 ? Math.floor(ms/60000)+' min' : Math.max(0,ms/1000).toFixed(1)+' s';
+}
+function runStats(run) {
+  if (!run.finished_at) return '';
+  const info = [['Queue to finish', elapsed(Date.parse(run.finished_at)-Date.parse(run.started_at))]];
+  if (run.strategy) {
+    info.push(['Strategy', strategyLabel(run.strategy)]);
+    if (['incremental','gitlab','upstream'].includes(run.strategy)) {
+      info.push(['Cache',run.strategy==='incremental'?'Hit':'Miss'],['Upstream read',bytes(run.upstream_bytes)],
+        ['GitLab read',bytes(run.read_bytes)],['GitLab write',bytes(run.write_bytes)]);
+    }
+  }
+  return properties(info)+(info.length>2?'<small>Git pack estimates. A dash means Git reported no size.</small>':'');
+}
+function ageLabel() {
+  if (storage.age === null) return 'Unlimited';
+  return storage.age % 86400000 === 0 ? storage.age/86400000+' days' : elapsed(storage.age);
+}
+function storageSettings() {
+  return properties([['Size limit',storage.limit===null?'Unlimited':bytes(storage.limit)],
+    ['Retention',ageLabel()],
+    ['Rebuild',storage.mode],['Workers',storage.workers]]);
+}
+function storageMetrics() {
+  const {used,limit,items,free,stats} = storage;
+  const pct = limit ? Math.min(100, used/limit*100) : 0;
+  const metrics = [
+    ['Cached',items.filter(r=>r.bytes).length+' / '+items.length,'mirrors'],
+    ['Disk free',bytes(free),'cache disk'],
+    ['Hit rate',stats.attempts?Math.round(100*stats.hits/stats.attempts)+'%':'—','last 7 days'],
+  ];
+  return `<section class="panel metrics"><div><div class="caps">Repository cache</div>
+    <div class="between"><span class="bigval">${bytes(used)} <small>/ ${limit===null?'Unlimited':bytes(limit)}</small></span>
+    <span class="gold pct">${limit?Math.round(pct)+'%':''}</span></div>
+    <div class="meter"><svg width="100%" height="100%" aria-hidden="true"><rect width="${pct}%" height="100%" fill="#ffb329"/></svg></div>
+    <small>${limit===null?'No size limit':!limit||!storage.age?'Retention disabled':bytes(Math.max(0,limit-used))+' remaining'}</small></div>
+    ${metrics.map(([key,n,note])=>`<div><div class="caps">${key}</div><span class="num">${n}</span><small>${note}</small></div>`).join('')}</section>`;
+}
+function cacheDetail(m, inline) {
+  const fields = [['Last source change',m.changed ? elapsed(storage.now-m.changed)+' ago':'—'],
+    ['Last transfer',strategyLabel(m.strategy)],['Retention',ageLabel()]];
+  const actions = `<div class="buttons"><a class="button outline" href="#detail/${m.id}">View mirror</a>
+    ${m.bytes?button('Clear '+bytes(m.bytes),'clear-one',{id:m.id,primary:true,disabled:snapshot.mirrors.some(active)}):''}</div>`;
+  if (inline) return '<div class="inline">'+properties(fields)+actions+'</div>';
+  return `<h2>Cache inspector <span class="muted">${serial(m.id)}</span></h2>
+    <div class="flex">${cartridge(m.id,true)}<div class="ident">
+    <div class="between"><span class="gold">${e(provider(m.source))}</span>
+    <span class="status ${m.bytes?'Synced':'empty'}"><span>${m.bytes?'Cached':'Uncached'}</span></span></div>
+    <div class="name">${e(repoName(m.source))}</div><small>→ ${e(m.project)}</small></div></div>
+    ${properties([['Local cache',bytes(m.bytes)],...fields])}
+    <p class="muted">${m.bytes?'Clearing this copy keeps the GitLab project and sync history.':'No local copy. ECHO can fetch it when the source changes.'}</p>${actions}`;
+}
+function cacheList() {
+  const f = filters.storage;
+  const sizes = new Map(storage.items.map(m=>[m.id,m]));
+  const list = snapshot.mirrors.map(m=>({...m,bytes:0,...sizes.get(m.id)})).filter(m=>
+    (m.source+' '+m.project).toLowerCase().includes(f.search.toLowerCase()) &&
+    (!f.status || (f.status==='cached')===Boolean(m.bytes)));
+  list.sort((a,b)=>f.order==='name'?repoName(a.source).localeCompare(repoName(b.source)):
+    f.order==='asc'?a.bytes-b.bytes:b.bytes-a.bytes);
+  const current = list.find(m=>m.id===storageId) ?? list[0];
+  storageId = current?.id;
+  const max = storage.items.reduce((n,m)=>Math.max(n,m.bytes),1);
+  const rows = list.map(m=>`<button data-action="storage-pick" data-pick="${m.id}" data-id="${m.id}"
+    class="line ${m===current?'selected':''}" aria-pressed="${m===current}">
+    ${cartridge(m.id)}<span>${e(repoName(m.source))}<small>${e(provider(m.source))}</small></span>
+    <span class="bar"><span>${bytes(m.bytes)}</span><svg width="100%" height="8" aria-hidden="true"><rect width="${100*m.bytes/max}%" height="8" fill="#e8a44a"/></svg></span>
+    </button>${m===current?cacheDetail(m,true):''}`).join('');
+  return `<div class="bay"><section class="panel"><div class="tools"><div class="search">${search('Find a repository',f.search)}</div>
+    ${selectFilter('status','Cache state',[['','All mirrors'],['cached','Cached'],['uncached','Uncached']],f.status)}
+    ${selectFilter('order','Sort by',[['desc','Size ↓'],['asc','Size ↑'],['name','Name']],f.order)}</div>
+    <div id="table">${rows || '<p class="note">No matching repositories.</p>'}</div></section>
+    <section class="panel" id="inspector">${current?cacheDetail(current,false):'Select a repository to inspect its cache.'}</section></div>`;
+}
+function usageChart() {
+  const {now,limit,samples} = storage;
+  const day=86400000, start=now-7*day;
+  const max=samples.reduce((n,s)=>Math.max(n,s.total),limit||1e6);
+  const y=n=>200-200*n/max;
+  const path=samples.map(({at,total},i)=>{
+    const x=Math.max(0,600*(at-start)/(7*day));
+    return i ? 'H'+x+' V'+y(total) : 'M'+x+' '+y(total);
+  }).join(' ')+' H600';
+  return `<div class="graph">${[0,1,2,3,4].map(i=>`<span class="tick">${bytes(max*(1-i/4))}</span>`).join('')}
+    <svg role="img" aria-label="Retained cache over seven days, currently ${bytes(storage.used)}" viewBox="0 0 600 200" preserveAspectRatio="none">
+    <defs><linearGradient id="fill" x2="0" y2="1"><stop stop-color="#ffaf25" stop-opacity=".38"/><stop offset="1" stop-color="#ffaf25" stop-opacity=".03"/></linearGradient></defs>
+    ${[0,50,100,150,200].map(n=>`<path stroke="#82552d" stroke-dasharray="5 5" d="M0 ${n} H600"/>`).join('')}
+    ${samples.length?`<path d="${path} V200 H${Math.max(0,600*(samples[0].at-start)/(7*day))} Z" fill="url(#fill)"/>
+    <path d="${path}" fill="none" stroke="#ffb329" stroke-width="2.4" vector-effect="non-scaling-stroke"/>`:''}</svg>
+    <div class="between days">${Array.from({length:8},(_,i)=>'<span>'+(i===7?'Now':new Date(start+i*day).toLocaleDateString([],{weekday:'short'}))+'</span>').join('')}</div></div>`;
+}
+function cacheTrends() {
+  return `<div class="history"><section class="panel"><div class="between"><span class="caps">Cache usage</span><span class="muted">Last 7 days</span></div>
+    ${usageChart()}</section><section class="panel"><h2>Cache settings</h2>${storageSettings()}
+    <div class="buttons">${button('View settings','storage-settings')}</div></section></div>
+    <section class="panel"><div class="between"><span class="caps">Cache activity</span><a class="gold" href="#storage">Repositories →</a></div>
+    ${storage.events.map(v=>`<div class="eventline"><time title="${e(fullTime(v.at))}">${e(elapsed(storage.now-v.at))} ago</time>
+    ${cartridge(v.mirror)}<span>${e(v.project || 'Removed mirror')}</span><span class="muted">${e(v.reason)}</span>
+    <span class="${v.delta<0?'green':'gold'}">${v.delta<0?'−':'+'}${bytes(Math.abs(v.delta))}</span></div>`).join('') || '<p class="note">No cache size changes in the last seven days.</p>'}</section>`;
+}
+function storageView() {
+  if (!storage) return '<p>Reading storage…</p>';
+  const trends = location.hash==='#storage/trends';
+  return `<div class="storage"><div class="switch"><h1>Storage</h1><a class="${trends?'':'on'}" href="#storage">Overview</a>
+    <a class="${trends?'on':''}" href="#storage/trends">Trends</a><button class="outline end" data-action="storage-settings">Settings</button></div>
+    ${storageMetrics()}${trends?cacheTrends():cacheList()}</div>`+
+    keys([['Help','#help'],trends?['Overview','#storage']:['Find','focus'],trends?['Activity','#activity']:['Trends','#storage/trends'],['Settings','storage-settings']]);
+}
+
 function runDetail(run) {
   if (!run) return '<p class="muted">Run a sync to see its progress here.</p>';
+  const stages = run.steps ? run.steps.split('|') : legacyStages;
   const current = stages.indexOf(run.stage);
   const steps = stages.map((stage,index)=>{
     const done = run.status==='synced'||index<current;
     const state = done ? 'Done' : index===current ? states[run.status] : 'Waiting';
-    return `<div class="prop"><span>${stage}</span><span class="${done?'green':state==='Failed'?'red':'gold'}">${state}</span></div>`;
+    return `<div class="prop"><span>${e(stage)}</span><span class="${done?'green':state==='Failed'?'red':'gold'}">${state}</span></div>`;
   });
   return (active(run) ? `<div class="progress" aria-label="${states[run.status]}">${stages.map((_,i)=>`<i class="${i<=current?'lit':''}"></i>`).join('')}</div>` : '') +
-    steps.join('') + (run.error ? `<pre class="note red">${e(run.error)}</pre>` : '') +
-    (run.output ? `<details><summary>Git push output</summary><pre>${e(run.output)}</pre></details>` : '');
+    steps.join('') + runStats(run) + (run.error ? `<pre class="note red">${e(run.error)}</pre>` : '') +
+    (run.output ? `<details><summary>Sync output</summary><pre>${e(run.output)}</pre></details>` : '');
 }
 function detailView(m) {
   const run = runs.find(r=>r.id===selectedRun) ?? runs.find(r=>r.project===m.project);
@@ -267,7 +395,10 @@ function passwordView(mode) {
       <div class="actions">${change ? '<a class="button" href="#mirrors">Cancel</a>' : ''}
       <button class="primary" type="submit">${label}</button></div>
     </form>
+    <div class="actions">
+    ${change && !snapshot.demo ? '<button data-action="clear-cache" class="signout">Clear cache</button>' : ''}
     ${change ? '<button data-action="logout" class="signout">Sign out</button>' : ''}
+    </div>
   </section>`;
 }
 
@@ -275,6 +406,7 @@ function showAccess(setup) {
   loadVersion++;
   snapshot = { destination: null, mirrors: [] };
   runs = [];
+  document.querySelector('#storage-settings').close();
   if (dialog.open) dialog.close('cancel');
   document.querySelector('.masthead').classList.add('locked');
   app.innerHTML = passwordView(setup ? 'setup' : 'login');
@@ -294,7 +426,7 @@ function render() {
   connection.textContent = snapshot.destination ? hostname(snapshot.destination.url) : 'No destination';
   connection.classList.toggle('connected', Boolean(snapshot.destination));
   document.querySelectorAll('[data-nav]').forEach((item) => {
-    const selected = item.dataset.nav === (['destination', 'activity', 'admin'].includes(view) ? view : 'mirrors');
+    const selected = item.dataset.nav === (['destination', 'activity', 'storage', 'admin'].includes(view) ? view : 'mirrors');
     if (selected) item.setAttribute('aria-current', 'page');
     else item.removeAttribute('aria-current');
   });
@@ -304,6 +436,7 @@ function render() {
     add: () => mappingView(),
     edit: () => current ? mappingView(current) : missing(),
     activity: activityView,
+    storage: storageView,
     destination: destinationView,
     help: helpView,
     admin: () => snapshot.admin ? passwordView('password') : helpView(),
@@ -314,7 +447,7 @@ function render() {
   app.setAttribute('aria-busy', 'false');
   if (focused) {
     const next = app.querySelector(`[data-filter="${focused}"]`);
-    next?.focus();
+    next?.focus({preventScroll:true});
     if (insertAt !== null) next?.setSelectionRange(insertAt, insertAt);
   }
 }
@@ -327,9 +460,11 @@ async function refresh() {
   const initial = route();
   const version = ++loadVersion;
   const query = initial.view === 'detail' && initial.id ? `/runs?mirror=${initial.id}` : `/runs?offset=${offset}`;
-  const [next, history] = await Promise.all([api('/state'), ['detail', 'activity'].includes(initial.view) ? api(query) : null]);
+  const [next, history, usage] = await Promise.all([api('/state'), ['detail', 'activity'].includes(initial.view) ? api(query) : null,
+    initial.view === 'storage' ? api('/storage') : null]);
   if (version !== loadVersion) return;
   lastRefresh = performance.now();
+  storage = usage;
   snapshot = next;
   runs = history?.runs ?? [];
   moreRuns = history?.more ?? false;
@@ -411,6 +546,28 @@ async function submit(form, test = false) {
 async function act(action, id, button) {
   const mirror = snapshot.mirrors.find((item) => item.id === id);
   switch (action) {
+    case 'storage-pick':
+      storageId=id;
+      render();
+      app.querySelector('.line.selected')?.focus({preventScroll:true});
+      app.querySelector('.inline')?.scrollIntoView({block:'nearest'});
+      return;
+    case 'storage-settings':
+      document.querySelector('#settings-body').innerHTML=storageSettings();
+      document.querySelector('#storage-settings').showModal();
+      return;
+    case 'clear-one':
+      if (!mirror || !await confirmAction('Clear local cache?', 'Remove the local copy of '+mirror.project+'? The GitLab project and sync history will be kept.', 'Clear cache', true)) return;
+      await api('/cache/'+id+'/clear','POST',{});
+      flash('Cleared the local copy of '+mirror.project+'.');
+      break;
+    case 'clear-cache':
+      if (await confirmAction('Clear cache?', 'Remove locally cached Git repositories? Your mappings, history and GitLab projects will be kept.', 'Clear cache', true)) {
+        await api('/cache/clear', 'POST', {});
+        flash('Repository cache cleared.');
+        await refresh();
+      }
+      return;
     case 'logout':
       await api('/session/logout', 'POST', {});
       location.replace('/');
@@ -500,7 +657,7 @@ window.addEventListener('hashchange', () => {
 });
 
 document.addEventListener('keydown', event => {
-  if (event.ctrlKey || event.metaKey || event.altKey || dialog.open) return;
+  if (event.ctrlKey || event.metaKey || event.altKey || document.querySelector('dialog[open]')) return;
   const { view, id } = route();
   const key = event.key;
   const query = app.querySelector('[data-filter="search"]');
@@ -537,8 +694,8 @@ document.addEventListener('keydown', event => {
 
 setInterval(() => {
   if (!snapshot.admin && !snapshot.demo) return;
-  if (document.hidden || dialog.open || pending || !['mirrors', 'detail', 'activity'].includes(route().view)) return;
-  if (snapshot.mirrors.some(active) || (route().view === 'mirrors' && performance.now() - lastRefresh > 60000)) void refresh().catch(() => {});
+  if (document.hidden || document.querySelector('dialog[open]') || pending || !['mirrors', 'detail', 'activity', 'storage'].includes(route().view)) return;
+  if (snapshot.mirrors.some(active) || (['mirrors','storage'].includes(route().view) && performance.now() - lastRefresh > 60000)) void refresh().catch(() => {});
 }, 1400);
 
 void refresh().catch((error) => {
