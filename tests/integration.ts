@@ -493,6 +493,7 @@ try {
     assert.equal(afterClear.used,storage.items.find((m:any)=>m.id===mirror.id).bytes);
     assert.equal(afterClear.events[0].reason,'Cleared');
     assert.equal(afterClear.items.length,2);
+    assert.deepEqual((await api('/state')).cache, { used: afterClear.used, limit: afterClear.limit });
     assert.ok((await api(`/runs?mirror=${another.id}`)).runs[0].strategy === 'gitlab');
     await api(`/mirrors/${another.id}`, 'DELETE');
     assert.equal((await cached(webCache)).length,1);

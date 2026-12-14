@@ -61,6 +61,11 @@ if (cache) {
   }, 3600_000).unref();
 }
 
+// Read the in-memory inventory without querying storage history on every dashboard poll.
+function cacheSummary() {
+  return { used: totalBytes(), limit: cache ? cache.policy.bytes : 20e9 };
+}
+
 const assets = new Map([
   ['/', Bun.file(join(import.meta.dir, 'web', 'index.html'))],
   ['/app.js', Bun.file(join(import.meta.dir, 'web', 'app.js'))],
@@ -217,13 +222,13 @@ async function api(request: Request, url: URL) {
         const entry = base && inventory.get(cacheKey(base, m.project));
         return { id: m.id, bytes: entry ? entry.bytes : 0, changed: changes.get(m.id), strategy: strategies.get(m.id) };
       });
-      return json({ ...history, items, now, used: totalBytes(), free: disk ? disk.bavail * disk.bsize : 184e9,
-        limit: cache ? cache.policy.bytes : 20e9, age: cache ? cache.policy.age : 30 * 86400000,
+      return json({ ...history, items, now, ...cacheSummary(), free: disk ? disk.bavail * disk.bsize : 184e9,
+        age: cache ? cache.policy.age : 30 * 86400000,
         workers: workerCount(), mode: rebuildMode() });
     }
     if (path === '/api/state') {
       const now = Date.now();
-      return json({ demo, admin: Boolean(admin), destination: state.publicDestination(), mirrors: state.dashboard(now), now });
+      return json({ demo, admin: Boolean(admin), destination: state.publicDestination(), mirrors: state.dashboard(now), cache: cacheSummary(), now });
     }
     if (path === '/api/runs') {
       const id = searchParams.has('mirror') ? Number(searchParams.get('mirror')) : null;

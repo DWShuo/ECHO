@@ -17,6 +17,7 @@ let selectedRun = null;
 let pending = false;
 let loadVersion = 0;
 let lastRefresh = 0;
+let offline = false;
 let noticeTimer;
 
 const e = (value = '') => String(value ?? '').replace(/[&<>"']/g, (character) => ({
@@ -121,11 +122,32 @@ function summary(m) {
   const log = m.started_at ? `${stamp(m.started_at)} Sync started<br>
     ${e(m.stage || states[m.status])}<br>
     ${m.finished_at ? stamp(m.finished_at) : ''} <span class="${m.error ? 'red' : active(m) ? 'gold' : 'green'}">${e(m.error || (active(m) ? states[m.status] : syncSummary(m.result)))}</span>` : 'Ready for the first sync.';
-  return `<section class="summary panel"><div><a class="flex" href="#detail/${m.id}">
+  return `<section class="summary panel ${activityClass(m)}"><div><a class="flex" href="#detail/${m.id}">
     ${cartridge(m.id,true)}<div class="ident"><div class="flex"><span class="gold">${e(provider(m.source))}</span><span class="end">${pill(m.status)}</span></div>
     <div class="name">${e(repoName(m.source))}</div>→ ${e(m.project)}</div></a></div>
     <div class="log">${log}</div>${syncButton(m)}</section>`;
 }
+const transferStages = new Set(['Fetch source', 'Push branches and tags', 'Rebuild from GitLab', 'Rebuild from source']);
+function activityClass(m) {
+  if (offline || m.status !== 'syncing') return '';
+  if (transferStages.has(m.stage)) return 'transferring disk-active';
+  return m.stage === 'Recover cache' ? 'disk-active' : '';
+}
+
+function statusStrip() {
+  const { mirrors, cache } = snapshot;
+  const counts = { synced: 0, failed: 0, syncing: 0, queued: 0, pending: 0 };
+  for (const m of mirrors) counts[m.status || 'pending']++;
+  const totals = Object.entries(counts)
+    .filter(([status,n]) => n || status === 'synced' || status === 'failed')
+    .map(([status,n]) => `<span class="${n ? status : 'muted'}">${n} ${states[status]}</span>`).join('');
+  return `<div class="system-strip" aria-label="Mirror status">
+    <span class="availability${offline ? ' offline' : ''}">ECHO ${offline ? 'offline' : 'online'}</span>
+    <span>${mirrors.length} mirror${mirrors.length === 1 ? '' : 's'}</span>${totals}
+    <a href="#storage">Cache ${bytes(cache.used)} / ${cache.limit === null ? 'Unlimited' : bytes(cache.limit)}</a>
+  </div>`;
+}
+
 function mirrorsView() {
   if (!snapshot.mirrors.length) return `<section class="center panel"><h2>Mirrors / 00</h2>
     <div class="flow">${tape}<div class="wire"></div><span class="green">Connected</span></div>
@@ -140,17 +162,17 @@ function mirrorsView() {
   const chosen = items.find(m => m.id === selectedMirror) ?? items.find(m => m.status === 'failed') ?? items[0];
   selectedMirror = chosen?.id;
   const suggestions = f.search.trim() ? commands.filter(([label]) => label.toLowerCase().startsWith(f.search.trim().toLowerCase())) : [];
-  const tools = `<div class="tools"><div class="search">${search('Find a mirror or run a command',f.search)}</div>
+  const tools = `<div class="tools"><div class="search">${search('Find mirror or command',f.search)}</div>
     ${selectFilter('source','Filter by source',[['','All sources'],...hosts.map(h=>[h,h])],f.source)}
     ${selectFilter('status','Filter by status',[['','All statuses'],...Object.entries(states)],f.status)}</div>` +
     (suggestions.length ? '<div class="commands">'+suggestions.map(([label,target])=>target.startsWith('#') ? `<a class="button" href="${target}">${label}</a>` : button(label,target)).join('')+'</div>' : '');
   const table = !chosen ? `<p class="panel">No matches. ${button('Clear filters','clear')}</p>` :
     `<div id="table"><div class="row head"><span></span><span class="caps">Source repository</span><span class="caps">GitLab project</span>
     <div class="scale"><span class="caps" title="Up to 64 recent runs per mapping">Sync history</span><div><span>−24h</span><span>−18h</span><span>−12h</span><span>−6h</span><span>Now</span></div></div>
-    <span class="caps">Status</span></div>` + items.map(m => `<div data-pick="${m.id}" class="row ${m===chosen?'selected':''}">
+    <span class="caps">Status</span></div>` + items.map(m => `<div data-pick="${m.id}" class="row ${activityClass(m)} ${m===chosen?'selected':''}">
     ${cartridge(m.id)}${sourceName(m)}<a href="#detail/${m.id}" title="Inspect ${e(m.project)}">${e(m.project)}</a>
     ${timeline(m)}${pill(m.status)}<div class="act">${syncButton(m,true)}</div></div>`).join('')+'</div>'+summary(chosen);
-  return tools + table + keys([['Help','#help'],['Add mirror','#add'],['Inspect','#detail/'+selectedMirror,null,!chosen],
+  return statusStrip() + tools + table + keys([['Help','#help'],['Add mirror','#add'],['Inspect','#detail/'+selectedMirror,null,!chosen],
     [chosen?.status==='failed'?'Retry':'Sync','sync',selectedMirror,!chosen||active(chosen)],['Sync all','sync-all',null,snapshot.mirrors.every(active)]]);
 }
 
@@ -293,7 +315,7 @@ function detailView(m) {
   const term = filters.detail.search;
   const matches = snapshot.mirrors.filter(r=>repoName(r.source).toLowerCase().includes(term.toLowerCase()));
   return header(active(m)?'Sync in progress':'Mirror inspector','<a href="#mirrors">← Mirrors</a>',serial(m.id)) +
-    `<div class="panel flex">${cartridge(m.id)}<div class="ident">${sourceName(m)}<br><small>${e(m.source)}</small></div>
+    `<div class="panel flex ${activityClass(m)}">${cartridge(m.id)}<div class="ident">${sourceName(m)}<br><small>${e(m.source)}</small></div>
     <span class="gold">→</span><a class="ident" ${snapshot.demo ? 'href="#destination"' : `href="${e(linkToProject(m.project))}" target="_blank" rel="noopener"`}>${e(m.project)} ↗<br><small>${e(hostname(snapshot.destination.url))}</small></a>${pill(m.status)}</div>
     <div class="runs"><section class="panel"><h2>Recent runs</h2>
     ${runs.slice(0,8).map(r=>`<button class="run ${r===run?'selected':''}" data-action="select-run" data-id="${r.id}">${stamp(r.started_at)}${pill(r.status)}</button>`).join('')||'No runs yet.'}
@@ -338,7 +360,7 @@ function mappingView(mirror = null) {
   const title = mirror ? 'Edit mapping' : 'Add mirror';
   const cancel = mirror ? `#detail/${mirror.id}` : '#mirrors';
   return header(title, `<a class="back" href="${cancel}">← ${mirror ? e(repoName(mirror.source)) : 'All mirrors'}</a>`) +
-    `<form data-form="${mirror ? 'edit' : 'add'}" data-id="${mirror?.id ?? ''}">
+    `<form class="mapping" data-form="${mirror ? 'edit' : 'add'}" data-id="${mirror?.id ?? ''}">
       <div class="split panel"><section><h2>01 / Repository mapping</h2>
         ${field('Public clone URL', 'source', { type: 'url', value: mirror?.source, placeholder: 'https://github.com/owner/project.git', readonly: Boolean(mirror) })}
         ${field('GitLab project path', 'project', { value: mirror?.project, placeholder: 'upstream/project' })}
@@ -409,6 +431,7 @@ function showAccess(setup) {
   document.querySelector('#storage-settings').close();
   if (dialog.open) dialog.close('cancel');
   document.querySelector('.masthead').classList.add('locked');
+  document.querySelector('.masthead').classList.remove('running');
   app.innerHTML = passwordView(setup ? 'setup' : 'login');
   app.setAttribute('aria-busy','false');
   app.querySelector('input[type=password]').focus();
@@ -441,6 +464,7 @@ function render() {
     help: helpView,
     admin: () => snapshot.admin ? passwordView('password') : helpView(),
   };
+  app.dataset.view = view;
   const scroll = app.querySelector('#table')?.scrollTop ?? 0;
   app.innerHTML = content[view]();
   if (app.querySelector('#table')) app.querySelector('#table').scrollTop = scroll;
@@ -456,14 +480,40 @@ function missing() {
   return header('Mirror unavailable') + '<p class="panel">This mirror has been removed. <a href="#mirrors">All mirrors</a></p>';
 }
 
-async function refresh() {
+function updateActivity(mirrors) {
+  document.querySelector('.masthead').classList.toggle('running', mirrors.some(m => m.status === 'syncing'));
+}
+
+function animateChanges(previous, previousStorage) {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const meter = app.querySelector('.meter rect');
+  if (meter && previousStorage?.limit && storage.limit === previousStorage.limit && storage.used !== previousStorage.used) {
+    const before = Math.min(100, 100 * previousStorage.used / storage.limit);
+    meter.animate([{width: before+'%'}, {width: meter.getAttribute('width')}], {duration:550, easing:'ease-out'});
+  }
+  const { view, id } = route();
+  if (view !== 'mirrors' && view !== 'detail') return;
+  const last = new Map(previous.map(m => [m.id, m]));
+  for (const m of snapshot.mirrors) {
+    const old = last.get(m.id);
+    if (m.status !== 'synced' || !old || (!active(old) && m.last_run_id === old.last_run_id)) continue;
+    const target = view === 'mirrors' ? app.querySelector(`.row[data-pick="${m.id}"]`)
+      : id === m.id ? app.querySelector('.panel.flex') : null;
+    target?.animate([{backgroundColor:'#a5df9944'}, {backgroundColor:'transparent'}], 750);
+  }
+}
+
+async function refresh(version = ++loadVersion) {
   const initial = route();
-  const version = ++loadVersion;
   const query = initial.view === 'detail' && initial.id ? `/runs?mirror=${initial.id}` : `/runs?offset=${offset}`;
   const [next, history, usage] = await Promise.all([api('/state'), ['detail', 'activity'].includes(initial.view) ? api(query) : null,
     initial.view === 'storage' ? api('/storage') : null]);
   if (version !== loadVersion) return;
+  offline = false;
   lastRefresh = performance.now();
+  const previous = snapshot.mirrors;
+  const previousStorage = storage;
+  updateActivity(next.mirrors);
   storage = usage;
   snapshot = next;
   runs = history?.runs ?? [];
@@ -473,6 +523,7 @@ async function refresh() {
     return;
   }
   render();
+  animateChanges(previous, previousStorage);
 }
 
 function setError(form, message, error = true) {
@@ -692,10 +743,38 @@ document.addEventListener('keydown', event => {
       snapshot.mirrors.find(m=>m.id===id)?.status==='failed') app.querySelector('[data-action="sync"]')?.click();
 });
 
-setInterval(() => {
-  if (!snapshot.admin && !snapshot.demo) return;
-  if (document.hidden || document.querySelector('dialog[open]') || pending || !['mirrors', 'detail', 'activity', 'storage'].includes(route().view)) return;
-  if (snapshot.mirrors.some(active) || (['mirrors','storage'].includes(route().view) && performance.now() - lastRefresh > 60000)) void refresh().catch(() => {});
+let polling = false;
+setInterval(async () => {
+  if (polling || (!snapshot.admin && !snapshot.demo) || document.hidden || pending) return;
+  const view = route().view;
+  const dashboard = ['mirrors','storage'].includes(view);
+  const elapsedSincePoll = performance.now() - lastRefresh;
+  if (offline && elapsedSincePoll < 5000) return;
+  if (!offline && !snapshot.mirrors.some(active) && !(dashboard && elapsedSincePoll > 60000)) return;
+  if (document.querySelector('dialog[open]')) return;
+  polling = true;
+  const redraw = dashboard || ['detail','activity'].includes(view);
+  const version = ++loadVersion;
+  try {
+    if (redraw) {
+      await refresh(version);
+    } else {
+      // Leave unsaved form fields intact while the reels are moving.
+      const next = await api('/state');
+      if (version !== loadVersion) return;
+      offline = false;
+      snapshot = next;
+      updateActivity(next.mirrors);
+    }
+  } catch {
+    if (version !== loadVersion) return;
+    lastRefresh = performance.now();
+    offline = true;
+    updateActivity([]);
+    if (view === 'mirrors' || view === 'detail') render();
+  } finally {
+    polling = false;
+  }
 }, 1400);
 
 void refresh().catch((error) => {
