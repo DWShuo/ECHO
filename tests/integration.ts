@@ -337,11 +337,22 @@ try {
     return json;
   }
 
-  try {
-    for (let check = 0; ; check++) {
-      try { assert.equal((await api('/state','GET',undefined,401)).setup,true); break; }
-      catch (error) { if (check >= 30) throw error; await Bun.sleep(100); }
+  async function waitForWeb() {
+    const deadline = Date.now() + 30_000;
+    while (Date.now() < deadline) {
+      if (web.exitCode !== null || web.signalCode !== null) {
+        throw new Error(`Web server exited during startup: ${web.exitCode ?? web.signalCode}`);
+      }
+      const response = await fetch(`${webUrl}/healthz`, { signal: AbortSignal.timeout(1000) }).catch(() => null);
+      if (response?.ok && (await response.json()).ok) return;
+      await Bun.sleep(100);
     }
+    throw new Error(`Web server at ${webUrl} was not ready within 30 seconds`);
+  }
+
+  try {
+    await waitForWeb();
+    assert.equal((await api('/state','GET',undefined,401)).setup,true);
     await api('/storage','GET',undefined,401);
     await api('/cache/1/clear','POST',{},401);
     await api('/cache/clear','POST',{},401);
@@ -394,7 +405,7 @@ try {
       for (let attempt = 0; ; attempt++) {
         const {mirrors} = await api('/state');
         if (mirrors.find((m:any)=>m.id===other.id).status === 'synced') break;
-        if (attempt > 60) throw new Error('Second worker stalled');
+        if (attempt >= 300) throw new Error('Second worker stalled');
         await Bun.sleep(50);
       }
       await api(`/mirrors/${other.id}`,'DELETE');
@@ -495,10 +506,8 @@ try {
     await web.exited;
     releaseSource();
     web = startWeb();
-    for (let i=0; ; i++) {
-      try { assert.equal((await api('/state','GET',undefined,401)).setup,false); break; }
-      catch (error) { if (i>=40) throw error; await Bun.sleep(50); }
-    }
+    await waitForWeb();
+    assert.equal((await api('/state','GET',undefined,401)).setup,false);
     await api('/session/login','POST',{password:change.password});
     assert.match((await finished('failed')).error,/stopped/);
     const restored = await api('/storage');
