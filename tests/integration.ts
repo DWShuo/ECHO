@@ -522,7 +522,16 @@ try {
     assert.equal((await api('/state')).mirrors.length, 0);
     assert.equal((await api('/runs')).runs[0].mirror_id, null);
     assert.deepEqual(await refs(), ['refs/heads/next', 'refs/tags/v1']);
-    assert.match(await (await fetch(webUrl)).text(), /ECHO/);
+    const html = await (await fetch(webUrl)).text();
+    assert.match(html, /ECHO/);
+    assert.match(html, /data-nav="storage"[\s\S]*data-nav="destination"/);
+    assert.match(html, /rel="icon" href="\/favicon\.ico"/);
+    const icon = await fetch(webUrl + '/favicon.ico');
+    assert.equal(icon.status, 200);
+    assert.equal(icon.headers.get('content-type'), 'image/x-icon');
+    const ico = new Uint8Array(await icon.arrayBuffer());
+    assert.deepEqual([...ico.slice(0,6)], [0,0,1,0,3,0]);
+    assert.deepEqual([ico[6], ico[22], ico[38]], [16,32,48]);
     console.log('Passed web destination setup, origin checks, token storage, background Git sync, failure details, mapping edit, and removal with retained history.');
 
   } finally {

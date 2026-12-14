@@ -65,6 +65,7 @@ const assets = new Map([
   ['/', Bun.file(join(import.meta.dir, 'web', 'index.html'))],
   ['/app.js', Bun.file(join(import.meta.dir, 'web', 'app.js'))],
   ['/styles.css', Bun.file(join(import.meta.dir, 'web', 'styles.css'))],
+  ['/favicon.ico', Bun.file(join(import.meta.dir, 'web', 'favicon.ico'), { type: 'image/x-icon' })],
   ['/deck.png', Bun.file(join(import.meta.dir, 'web', 'deck.png'))],
 ]);
 
