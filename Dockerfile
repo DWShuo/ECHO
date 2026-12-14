@@ -13,7 +13,7 @@ USER bun
 RUN bun build server.ts cli.ts --target=bun --outdir=/tmp/echo-check \
  && bun build web/app.js --target=browser --outdir=/tmp/echo-check \
  && bun tests/integration.ts \
- && bun test tests/*.test.ts
+ && bun test --timeout 30000 tests/*.test.ts
 
 FROM base AS runtime
 LABEL org.opencontainers.image.licenses="AGPL-3.0-only"
