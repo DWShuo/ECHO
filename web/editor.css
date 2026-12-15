@@ -1,4 +1,4 @@
-main:has(#editor){width:min(100%,82em);align-self:center}
+main:has(#editor,#schedule){width:min(100%,82em);align-self:center}
 #menu{background:#120a05}
 #editor,.identity .big{position:relative}
 .filter-select:after{content:" ▾";color:var(--gold)}
@@ -23,12 +23,12 @@ main:has(#editor){width:min(100%,82em);align-self:center}
 #menu,.branchbox,#review{scrollbar-width:thin}
 #menu:focus-visible{outline:0}
 #menu:focus-visible .cursor{outline:1px solid var(--gold);outline-offset:-1px}
-@media(max-width:820px){#menu [role=option]{min-height:44px}main:has(#editor){max-width:45em}}
+@media(max-width:820px){#menu [role=option]{min-height:44px}main:has(#editor,#schedule){max-width:45em}}
 #editor #warning:empty{display:none}
 #editor .properties dd,#removals,#review dd{max-height:12em;overflow:auto}
 #editor #summary strong{max-height:5em;display:block;overflow:auto}
 @media(max-width:520px){#review{padding:1em}}
-:is(#editor,#review){
+:is(#editor,#review,#schedule){
   .title button,button.link{border:0;padding:.25em 0;font-size:.9em;color:var(--dim)}
   .title button:hover,button.link:hover{color:var(--gold)}
   .layout{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:18px;align-items:start}

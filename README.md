@@ -2,7 +2,7 @@
 
 ECHO is a self-hosted Git mirroring tool that copies public repositories from GitHub, GitLab, Forgejo, Gitea and other HTTP(S) Git hosts into your own GitLab instance. Mirror an entire repository, follow its default branch or sync just the branches you need.
 
-Mirror a library from GitHub to GitLab, then use **Sync all** to refresh it alongside your other dependencies. Sync branches and tags on demand from the web console or CLI. The dashboard shows 24 hours of sync history so you can spot failures, inspect the logs and retry.
+Mirror a library from GitHub to GitLab, then use **Sync all** to refresh it alongside your other dependencies. Schedule automatic GitLab mirror updates from the web console or sync branches and tags on demand from the console or CLI. The dashboard shows 24 hours of sync history so you can spot failures, inspect the logs and retry.
 
 ![ECHO dashboard showing six demo mirrors, their 24-hour sync history, and a successful GitHub-to-GitLab sync](docs/echo-dashboard.png)
 
@@ -84,9 +84,22 @@ Existing installations keep their original full-sync behavior until you apply se
 
 ## Everyday use
 
-- Select **Sync** for one mirror or **Sync all** for the whole list. There is no built-in schedule. **Synced** describes the last run.
+- Select **Sync** for one mirror or **Sync all** for the whole list. **Synced** describes the last run.
 - Select a mirror and press Enter to inspect a run. **Activity** shows runs across projects. Press F1 for keyboard shortcuts.
 - **Edit mirror** can change the destination and queue a sync. **Remove mirror** stops tracking the mirror. Both actions keep the previous GitLab project.
+
+### Schedule automatic syncs
+
+Automation starts **off**, including after an upgrade. To turn it on, open **Schedule**, enable **Automatic sync**, choose an interval and select **Save schedule**. The web server runs the scheduler even with the browser closed. It shares ECHO’s SQLite database and worker pool. The CLI remains on demand.
+
+- The default is **every 6 hours**. Choose 15 minutes, hourly, every 6 hours, daily, weekly or a custom interval from 1 to 43,200 whole minutes. Daily and weekly mean 24 and 168 elapsed hours. The console displays deadlines in your browser’s time zone.
+- Each new mirror inherits the global schedule. Under **Mirror schedules**, find a project and select **Edit**. Set a different interval or **Manual only** and save. You can also open its schedule from the inspector. Manual only still permits **Sync** and **Sync all**.
+- **Stagger start times** spreads first runs over up to a quarter of the interval, capped at 30 minutes. With the default settings, first runs start between 6 hours and 6 hours 30 minutes after enabling. Later runs keep their interval. Changing the interval or staggering restarts affected timers.
+- ECHO checks for due work every five seconds. Busy mirrors cannot run twice at once. Scheduled syncs use the same branch, tag and cache settings as manual runs. Unchanged mirrors skip Git object transfer.
+- Failed automatic runs retry after 1, 2 and 4 minutes by default. Choose **Off** or up to five retries (8 and 16 minutes for the last two). A successful manual sync clears a pending retry. After the retry cycle, the regular interval resumes.
+- Pausing automation lets active jobs finish and clears pending timers. Re-enabling starts fresh timers. Restarting the server preserves deadlines and attempts, with one catch-up run per overdue mirror as capacity becomes available.
+
+Check **Activity** or the inspector to see whether a run was manual, scheduled or a retry. Automatic runs can overwrite or remove tracked references just like manual runs.
 
 ### See what is using disk space
 

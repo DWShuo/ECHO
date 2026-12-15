@@ -1,3 +1,4 @@
+import { scheduleStore, type Trigger } from './schedule';
 import { storageHistory } from './storage';
 import { Database } from 'bun:sqlite';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
@@ -95,7 +96,9 @@ export function openState(dir: string | null) {
     return Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]).toString('utf8');
   }
 
+  const schedule = scheduleStore(db);
   return {
+    schedule,
     storage: storageHistory(db),
     interruptRuns() {
       db.run(`UPDATE runs SET status = 'failed', error = 'The server stopped before this sync finished.',
@@ -150,7 +153,8 @@ export function openState(dir: string | null) {
         SELECT started_at, status FROM runs WHERE mirror_id = ? AND project = ? AND started_at >= ?
         ORDER BY started_at DESC LIMIT 64
       `);
-      return this.mirrors().map(m => ({ ...m, history: recent.all(m.id, m.project, since).reverse() }));
+      const timing = schedule.list();
+      return this.mirrors().map(m => ({ ...m, schedule: timing.get(m.id), history: recent.all(m.id, m.project, since).reverse() }));
     },
     mirror(id: number) {
       const row = db.query<Mirror & {config:string}, [number]>('SELECT * FROM mirrors WHERE id = ?').get(id);
@@ -163,6 +167,7 @@ export function openState(dir: string | null) {
       return db.transaction(()=>{
         const id = Number(db.run('INSERT INTO mirrors (source,project,config) VALUES (?,?,?)',
           [input.source,input.project,JSON.stringify(settings(input.settings))]).lastInsertRowid);
+        schedule.add(id);
         if (managed) this.record(id,managed);
         return id;
       })();
@@ -179,23 +184,24 @@ export function openState(dir: string | null) {
         ? db.query<Run, [number]>('SELECT r.*,t.strategy,t.source AS upstream_bytes,t.read AS read_bytes,t.write AS write_bytes FROM runs r LEFT JOIN transfers t ON t.run=r.id ORDER BY r.id DESC LIMIT 101 OFFSET ?').all(offset)
         : db.query<Run, [number, number]>('SELECT r.*,t.strategy,t.source AS upstream_bytes,t.read AS read_bytes,t.write AS write_bytes FROM runs r LEFT JOIN transfers t ON t.run=r.id WHERE mirror_id = ? ORDER BY r.id DESC LIMIT 101 OFFSET ?').all(mirrorId, offset);
     },
-    queue(mirror: Mirror, startedAt = new Date().toISOString()) {
+    queue(mirror: Mirror, startedAt = new Date().toISOString(), trigger:Trigger = 'manual', attempt=0) {
       const config=settings(mirror.settings);
       const scope=(config.mode==='selected' ? config.branches.length+' selected' :
         config.mode==='default' ? 'Default branch' : 'All branches')+(config.tags?' · Tags on':' · Tags off');
-      return Number(db.run(`INSERT INTO runs (mirror_id, source, project, status, started_at, scope) VALUES (?, ?, ?, 'queued', ?, ?)`,
-        [mirror.id, mirror.source, mirror.project, startedAt, scope]).lastInsertRowid);
+      return Number(db.run(`INSERT INTO runs (mirror_id, source, project, status, started_at, scope, trigger_kind, attempt) VALUES (?, ?, ?, 'queued', ?, ?, ?, ?)`,
+        [mirror.id, mirror.source, mirror.project, startedAt, scope, trigger, attempt]).lastInsertRowid);
     },
     stage(id: number, stage: string | null) {
       db.run(`UPDATE runs SET status = 'syncing', stage = ?,
         steps = CASE WHEN ? IS NULL THEN NULL ELSE coalesce(steps || '|', '') || ? END WHERE id = ?`, [stage, stage, stage, id]);
     },
-    finish(id: number, result: { projectUrl: string; output: string } | { error: string }, finishedAt = new Date().toISOString()) {
+    finish: db.transaction((id: number, result: { projectUrl: string; output: string } | { error: string }, finishedAt = new Date().toISOString()) => {
       const success = 'projectUrl' in result;
+      schedule.complete(id,success,Date.parse(finishedAt));
       db.run('UPDATE runs SET status = ?, finished_at = ?, error = ?, output = ?, project_url = ? WHERE id = ?', [
         success ? 'synced' : 'failed', finishedAt, success ? null : result.error,
         success ? result.output : null, success ? result.projectUrl : null, id,
       ]);
-    },
+    }),
   };
 }

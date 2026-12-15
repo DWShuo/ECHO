@@ -43,6 +43,8 @@ const assert = require('node:assert/strict');
       storage: '.bay',
       'storage/trends': '.graph',
       destination: '[data-view=destination] #auto',
+      schedule: '#enabled',
+      'schedule/1': '#schedule-status a',
       admin: '[data-view=admin]',
       help: '.help',
     })) {
@@ -85,8 +87,8 @@ const assert = require('node:assert/strict');
         count++;
         if (
           process.env.SCREENSHOTS &&
-          ['edit/1', 'add', 'destination'].includes(hash) &&
-          ['360x800', '900x900', '1366x768'].includes(s)
+          ['schedule', 'schedule/1'].includes(hash) &&
+          ['360x800', '768x1024', '900x900', '1366x768', '2560x1440'].includes(s)
         )
           await p.screenshot({ path: 'actual-' + hash.replace('/', '-') + '-' + s + '.png', fullPage: true });
         if (hash === 'add') {
@@ -106,6 +108,37 @@ const assert = require('node:assert/strict');
     console.log({ issues, count, errors });
     assert.deepEqual(issues, {});
     await p.setViewportSize({ width: 385, height: 833 });
+    const saveTiming=async()=>{
+      const response=p.waitForResponse(r=>r.url().endsWith('/api/schedule'));
+      await p.tap('#save-schedule');
+      assert.ok((await response).ok());
+      await p.waitForSelector('#save-schedule:enabled');
+    };
+    await go('schedule','#enabled');
+    assert.equal(await p.getAttribute('#enabled','aria-checked'),'false');
+    await p.tap('#enabled');
+    await p.tap('#cadence');
+    await p.keyboard.press('End');
+    await p.keyboard.press('Enter');
+    await p.fill('#minutes','0');
+    assert.ok(await p.isDisabled('#save-schedule'));
+    await p.fill('#minutes','37');
+    await saveTiming();
+    assert.match(await p.innerText('#schedule-status'),/active/i);
+    await p.fill('#find-schedule','atlas');
+    await p.tap('.schedule-row');
+    await p.waitForSelector('#schedule-status a');
+    await p.tap('#cadence');
+    await p.tap('#menu [data-opt="1"]');
+    await saveTiming();
+    assert.match(await p.innerText('#schedule-status'),/Manual only/);
+    await p.tap('#schedule-status a');
+    await p.waitForSelector('.scope-label');
+    assert.match(await p.innerText('.scope-label'),/Manual only/);
+    await go('schedule','#enabled');
+    await p.tap('#enabled');
+    await saveTiming();
+    assert.match(await p.innerText('#schedule-status'),/paused/i);
     await go('mirrors', '.system-strip');
     await p.click('[data-filter=status]');
     await p.keyboard.press('End');

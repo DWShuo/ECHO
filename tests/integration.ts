@@ -367,6 +367,7 @@ try {
     await waitForWeb();
     assert.equal((await api('/state','GET',undefined,401)).setup,true);
     await api('/storage','GET',undefined,401);
+    await api('/schedule','POST',{},401);
     await api('/cache/1/clear','POST',{},401);
     await api('/cache/clear','POST',{},401);
     const password = 'first-password';
@@ -531,6 +532,49 @@ try {
     await api(`/mirrors/${mirror.id}/sync`, 'POST', undefined, 202);
     assert.equal((await finished('synced')).strategy,'unchanged');
     console.log('Passed forced restart, cached inventory, historical metrics, token recovery and retry.');
+
+    const automation=(await api('/state')).automation;
+    assert.equal(automation.enabled,false);
+    const rule={...automation,enabled:true,minutes:37,stagger:false};
+    await api('/schedule','POST',rule,403,'http://untrusted.example');
+    await api('/schedule','POST',{...rule,minutes:-1},400);
+    const enabled=await api('/schedule','POST',rule);
+    await api('/schedule','POST',rule,409);
+    const manual=await api('/schedule','POST',{mirror:mirror.id,minutes:0,revision:enabled.revision});
+    assert.equal((await api('/state')).mirrors[0].schedule.due,null);
+    const restoredRule=await api('/schedule','POST',{mirror:mirror.id,minutes:null,revision:manual.revision});
+    // Move the disposable database deadline into the past between real server starts.
+    async function overdueRestart() {
+      web.kill();
+      await web.exited;
+      const fixture=new Database(join(webData,'mirror.sqlite3'));
+      fixture.run('UPDATE schedules SET due=? WHERE mirror=?',[Date.now()-86400000,mirror.id]);
+      fixture.close();
+      web=startWeb();
+      await waitForWeb();
+      await api('/session/login','POST',{password:change.password});
+    }
+    outage='/source.git/';
+    await overdueRestart();
+    const failedAuto=await finished('failed');
+    assert.equal(failedAuto.trigger_kind,'scheduled');
+    assert.equal((await api('/state')).mirrors[0].schedule.attempt,1);
+    outage='';
+    pauseSource=new Promise<void>(resolve=>{releaseSource=resolve});
+    await overdueRestart();
+    try {
+      const retry=await finished('syncing');
+      assert.equal(retry.trigger_kind,'retry');
+      assert.equal(retry.attempt,1);
+      await api('/mirrors/'+mirror.id+'/sync','POST',undefined,409);
+    } finally {releaseSource()}
+    await finished('synced');
+    const recovered=(await api('/state')).mirrors[0].schedule;
+    assert.equal(recovered.attempt,0);
+    assert.ok(recovered.due>Date.now());
+    assert.equal((await api('/runs?mirror='+mirror.id)).runs.filter((r:any)=>r.trigger_kind!=='manual').length,2);
+    await api('/schedule','POST',{...restoredRule,enabled:false});
+    console.log('Passed schedule persistence, coalesced restart, automatic failure, retry recovery and duplicate rejection.');
 
     const mapping = '/mirrors/'+mirror.id;
     const config = () => api(mapping+'/config');

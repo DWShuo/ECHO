@@ -1,3 +1,4 @@
+import { validPolicy, validMinutes, type Trigger } from './src/schedule';
 import { editor, sample, RequestError } from './src/editor';
 import { settings, plan } from './src/scope';
 import { adminAccess, AdminError } from './src/admin';
@@ -70,6 +71,7 @@ function cacheSummary() {
 
 const assets = new Map([
   ['/', Bun.file(join(import.meta.dir, 'web', 'index.html'))],
+  ['/schedule.js', Bun.file(join(import.meta.dir,'web','schedule.js'))],
   ['/editor.js', Bun.file(join(import.meta.dir,'web','editor.js'))],
   ['/editor.css', Bun.file(join(import.meta.dir,'web','editor.css'))],
   ['/app.js', Bun.file(join(import.meta.dir, 'web', 'app.js'))],
@@ -130,9 +132,25 @@ function destination() {
   return configured;
 }
 
-function enqueue(mirror: Mirror, target: GitLabDestination) {
+function dispatchDue() {
+  const capacity = workerCount() - busy.size;
+  if (capacity <= 0) return;
+  try {
+    const due = state.schedule.due(Date.now(),workerCount()).filter(task=>!busy.has(task.mirror));
+    if (!due.length) return;
+    const target = destination();
+    for (const task of due.slice(0,capacity)) {
+      const mirror = state.mirror(task.mirror);
+      if (mirror) enqueue(mirror,target,task.attempt ? 'retry' : 'scheduled',task.attempt);
+    }
+  } catch (error) {
+    console.error('Schedule dispatch failed:',error instanceof RequestError ? error.message : 'Check local state.');
+  }
+}
+
+function enqueue(mirror: Mirror, target: GitLabDestination, trigger:Trigger='manual', attempt=0) {
   if (busy.has(mirror.id)) return null;
-  const id = state.queue(mirror);
+  const id = state.queue(mirror,undefined,trigger,attempt);
   inventoryOwners.set(cacheKey(target.url, mirror.project), mirror);
   busy.add(mirror.id);
   void pool.run(async () => {
@@ -165,6 +183,7 @@ function enqueue(mirror: Mirror, target: GitLabDestination) {
         cleanupPending = false;
         await cleanup();
       }
+      setImmediate(dispatchDue);
     }
   });
   return id;
@@ -199,6 +218,24 @@ async function api(request: Request, url: URL) {
     if (method === 'POST' && path === '/api/session/password') {
       return sessionResponse(await admin.update(request, await body(request), false));
     }
+  }
+  if (method==='POST' && path==='/api/schedule') {
+    const input=await body(request);
+    if (input.revision!==state.schedule.policy().revision)
+      throw new RequestError('Schedule changed. Reload before saving.',409);
+    if ('mirror' in input) {
+      const {mirror,minutes}=input;
+      if (typeof mirror!=='number' || !Number.isSafeInteger(mirror) || !state.mirror(mirror))
+        throw new RequestError('Mirror not found.',404);
+      if (minutes!==null && minutes!==0 && !validMinutes(minutes))
+        throw new RequestError('Use 1 to 43200 minutes, inherit or manual only.');
+      state.schedule.override(mirror,minutes);
+    } else {
+      if (!validPolicy(input)) throw new RequestError('Check the interval, stagger and retry settings.');
+      if (input.enabled && !demo) destination();
+      state.schedule.save(input);
+    }
+    return json(state.schedule.policy());
   }
   const configPath=path.match(/^\/api\/mirrors\/(\d+)\/config$/);
   if (configPath || ['/api/discover','/api/check','/api/namespaces','/api/defaults'].includes(path)) {
@@ -264,7 +301,7 @@ async function api(request: Request, url: URL) {
     }
     if (path === '/api/state') {
       const now = Date.now();
-      return json({ demo, admin: Boolean(admin), destination: state.publicDestination(), defaults:state.defaults(), mirrors: state.dashboard(now), cache: cacheSummary(), now });
+      return json({ demo, automation:{...state.schedule.policy(),workers:workerCount()}, admin: Boolean(admin), destination: state.publicDestination(), defaults:state.defaults(), mirrors: state.dashboard(now), cache: cacheSummary(), now });
     }
     if (path === '/api/runs') {
       const id = searchParams.has('mirror') ? Number(searchParams.get('mirror')) : null;
@@ -388,4 +425,6 @@ const server = Bun.serve({
   },
 });
 state.interruptRuns();
+dispatchDue();
+setInterval(dispatchDue, 5000).unref();
 console.log(`ECHO is listening at ${server.url.origin}`);

@@ -1,3 +1,4 @@
+import {mountSchedule, nextLabel, nextJob} from './schedule.js';
 import { mount, resetEditor, openMenu } from './editor.js';
 const app = document.querySelector('#app');
 const notice = document.querySelector('#notice');
@@ -34,7 +35,7 @@ const stamp = (value) => value ? `<time datetime="${e(value)}" title="${e(fullTi
 
 function route() {
   const [view, raw] = location.hash.slice(1).split('/');
-  return { view: ['mirrors', 'detail', 'add', 'edit', 'activity', 'storage', 'destination', 'help', 'admin'].includes(view) ? view : 'mirrors', id: Number(raw) };
+  return { view: ['mirrors', 'detail', 'add', 'edit', 'activity', 'storage', 'schedule', 'destination', 'help', 'admin'].includes(view) ? view : 'mirrors', id: Number(raw) };
 }
 
 function flash(message, error = false) {
@@ -97,7 +98,7 @@ function keys(items) {
     return `<button data-action="${target}" data-id="${id ?? ''}" ${disabled ? 'disabled' : ''}>${text}</button>`;
   }).join('') + '</footer>';
 }
-const commands = [['Add mirror','#add'],['Sync all','sync-all'],['Activity','#activity'],['Storage','#storage'],['Destination','#destination'],['Help','#help']];
+const commands = [['Add mirror','#add'],['Sync all','sync-all'],['Activity','#activity'],['Storage','#storage'],['Schedule','#schedule'],['Destination','#destination'],['Help','#help']];
 function timeline(m) {
   const marks = m.history.map(run => {
     const x = 2 + 96 * Math.min(1, Math.max(0, 1 - (snapshot.now - Date.parse(run.started_at)) / 86400000));
@@ -145,9 +146,11 @@ function statusStrip() {
   const totals = Object.entries(counts)
     .filter(([status,n]) => n || status === 'synced' || status === 'failed')
     .map(([status,n]) => `<span class="${n ? status : 'muted'}">${n} ${states[status]}</span>`).join('');
+  const upcoming=nextJob(snapshot);
   return `<div class="system-strip" aria-label="Mirror status">
     <span class="availability${offline ? ' offline' : ''}">ECHO ${offline ? 'offline' : 'online'}</span>
     <span>${mirrors.length} mirror${mirrors.length === 1 ? '' : 's'}</span>${totals}
+    <a href="#schedule">${snapshot.automation.enabled?(upcoming?'Next · '+nextLabel(upcoming,snapshot.now):'Automation active'):'Automation paused'}</a>
     <a href="#storage">Cache ${bytes(cache.used)} / ${cache.limit === null ? 'Unlimited' : bytes(cache.limit)}</a>
   </div>`;
 }
@@ -301,6 +304,9 @@ function storageView() {
     keys([['Help','#help'],trends?['Overview','#storage']:['Find','focus'],trends?['Activity','#activity']:['Trends','#storage/trends'],['Settings','storage-settings']]);
 }
 
+function triggerLabel(run) {
+  return run.trigger_kind==='retry'?'Retry '+run.attempt:run.trigger_kind==='scheduled'?'Scheduled':'Manual';
+}
 function runDetail(run) {
   if (!run) return '<p class="muted">Run a sync to see its progress here.</p>';
   const stages = run.steps ? run.steps.split('|') : legacyStages;
@@ -311,7 +317,7 @@ function runDetail(run) {
     return `<div class="prop"><span>${e(stage)}</span><span class="${done?'green':state==='Failed'?'red':'gold'}">${state}</span></div>`;
   });
   return (active(run) ? `<div class="progress" aria-label="${states[run.status]}">${stages.map((_,i)=>`<i class="${i<=current?'lit':''}"></i>`).join('')}</div>` : '') +
-    (run.scope ? '<p class="muted">'+e(run.scope)+'</p>' : '') + steps.join('') + runStats(run) + (run.error ? `<pre class="note red">${e(run.error)}</pre>` : '') +
+    '<p class="muted">'+triggerLabel(run)+(run.scope?' · '+e(run.scope):'')+'</p>' + steps.join('') + runStats(run) + (run.error ? `<pre class="note red">${e(run.error)}</pre>` : '') +
     (run.output ? `<details><summary>Sync output</summary><pre>${e(run.output)}</pre></details>` : '');
 }
 function detailView(m) {
@@ -321,9 +327,9 @@ function detailView(m) {
   return header(active(m)?'Sync in progress':'Mirror inspector','<a href="#mirrors">← Mirrors</a>',serial(m.id)) +
     `<div class="panel flex ${activityClass(m)}">${cartridge(m.id)}<div class="ident">${sourceName(m)}<br><small>${e(m.source)}</small></div>
     <span class="gold">→</span><a class="ident" ${snapshot.demo ? 'href="#destination"' : `href="${e(linkToProject(m.project))}" target="_blank" rel="noopener"`}>${e(m.project)} ↗<br><small>${e(hostname(snapshot.destination.url))}</small></a>${pill(m.status)}</div>
-    <div class="muted scope-label">${scopeLabel(m,true)}</div>
+    <div class="muted scope-label">${scopeLabel(m,true)}<br>Last sync · ${m.started_at?e(fullTime(m.started_at)):'—'} · <a class="gold" href="#schedule/${m.id}">Schedule · ${nextLabel(m,snapshot.now)} →</a></div>
     <div class="runs"><section class="panel"><h2>Recent runs</h2>
-    ${runs.slice(0,8).map(r=>`<button class="run ${r===run?'selected':''}" data-action="select-run" data-id="${r.id}">${stamp(r.started_at)}${pill(r.status)}</button>`).join('')||'No runs yet.'}
+    ${runs.slice(0,8).map(r=>`<button class="run ${r===run?'selected':''}" data-action="select-run" data-id="${r.id}"><span>${stamp(r.started_at)} · ${triggerLabel(r)}</span>${pill(r.status)}</button>`).join('')||'No runs yet.'}
     <div class="finder">${search('Find a mirror',term)}${term ? matches.map(r=>`<a class="run" href="#detail/${r.id}">${e(repoName(r.source))}</a>`).join('') || 'No matches.' : ''}</div></section>
     <section class="panel"><h2>Run log ${run ? ' / '+e(fullTime(run.started_at)) : ''}</h2>${run && run.project!==m.project ? 'Previous path · '+e(run.project):''}${runDetail(run)}</section></div>
     <div class="actions">${button('Remove mirror','remove',{id:m.id,disabled:active(m)})}<a class="button" href="#edit/${m.id}">Edit mirror</a>${syncButton(m)}</div>` +
@@ -336,7 +342,7 @@ function activityView() {
   return header('Activity','','Sync runs') + `<div class="tools"><div class="search">${search('Filter by repository or project',f.search)}</div>
     ${selectFilter('status','Filter by result',[['','All results'],...Object.entries(states).filter(([k])=>k!=='pending')],f.status)}</div>
     <div id="table"><div class="row head event">${['Time','ID','Source repository','GitLab project','Result','Run'].map(h=>`<span class="caps">${h}</span>`).join('')}</div>
-    ${items.map(r=>`<div data-pick="${r.id}" class="row event ${run===r?'selected':''}">${stamp(r.started_at)}${cartridge(r.mirror_id)}${sourceName(r)}<span>${e(r.project)}</span>${pill(r.status)}
+    ${items.map(r=>`<div data-pick="${r.id}" class="row event ${run===r?'selected':''}"><span>${stamp(r.started_at)}<br><small>${triggerLabel(r)}</small></span>${cartridge(r.mirror_id)}${sourceName(r)}<span>${e(r.project)}</span>${pill(r.status)}
     <button class="act" aria-label="Inspect run ${r.id}" data-action="select-run" data-id="${r.id}">[ ↗ ]</button></div>`).join('') || (runs.length?'No matches on this page.':'No sync runs yet.')}</div>
     ${offset||moreRuns ? '<div class="actions">'+button('Newer','newer',{disabled:!offset})+button('Older','older',{disabled:!moreRuns})+'</div>':''}
     ${run ? `<section class="panel"><div class="flex"><div class="ident">${sourceName(run)} · ${e(fullTime(run.started_at))}</div>
@@ -347,7 +353,7 @@ function helpView() {
   return header('Operator guide','<a href="#mirrors">Close ×</a>','Command Deck') +
     `<section class="panel"><h2>Keyboard controls</h2><div class="help">${[['/','Focus search'],['↑ ↓','Move selection'],['Enter','Inspect or run command'],['Esc','Go back'],['F1 – F5','Actions in the footer'],['R','Retry in inspector']].map(([key,label])=>`<div class="prop"><span>${key}</span>${label}</div>`).join('')}</div></section>
     <section class="panel"><h2>Console</h2><div class="help"><a class="button" href="#mirrors">Mirrors</a><a class="button" href="#add">Add mirror</a><a class="button" href="#activity">Activity</a><a class="button" href="#destination">Destination</a></div></section>
-    <p class="note">Syncs run on request. The timeline shows up to 64 runs per current mapping over the past 24 hours. <span class="green">■ Synced</span> · <span class="red">× Failed</span> · <span class="gold">■ Queued or syncing</span></p>` + keys([['Close','#mirrors']]);
+    <p class="note">Sync manually or enable automatic sync under Schedule. The timeline shows up to 64 runs per current mapping over the past 24 hours. <span class="green">■ Synced</span> · <span class="red">× Failed</span> · <span class="gold">■ Queued or syncing</span></p>` + keys([['Close','#mirrors']]);
 }
 function field(label, name, { value = '', placeholder = '', type = 'text', required = true, readonly = false, hidden = false } = {}) {
   return `<label class="field" ${hidden ? 'hidden' : ''}>${label}<input type="${type}" name="${name}" value="${e(value)}" placeholder="${e(placeholder)}" ${required ? 'required' : ''} ${readonly ? 'readonly' : ''} autocomplete="off" spellcheck="false"></label>`;
@@ -441,7 +447,7 @@ function render() {
   connection.textContent = snapshot.destination ? hostname(snapshot.destination.url) : 'No destination';
   connection.classList.toggle('connected', Boolean(snapshot.destination));
   document.querySelectorAll('[data-nav]').forEach((item) => {
-    const selected = item.dataset.nav === (['destination', 'activity', 'storage', 'admin'].includes(view) ? view : 'mirrors');
+    const selected = item.dataset.nav === (['destination', 'activity', 'storage', 'schedule', 'admin'].includes(view) ? view : 'mirrors');
     if (selected) item.setAttribute('aria-current', 'page');
     else item.removeAttribute('aria-current');
   });
@@ -452,6 +458,9 @@ function render() {
     edit: () => current ? mappingView(current) : missing(),
     activity: activityView,
     storage: storageView,
+    schedule: () => id && !current ? missing() : header(current?'Mirror schedule':'Schedule',
+      current?'<a href="#schedule">← All schedules</a>':'',current?serial(id):'Automatic sync')+
+      '<div id="schedule"></div>'+keys([['Back',current?'#schedule':'#mirrors'],['Save','save-schedule']]),
     destination: destinationView,
     help: helpView,
     admin: () => snapshot.admin ? passwordView('password') : helpView(),
@@ -460,6 +469,8 @@ function render() {
   const scroll = app.querySelector('#table')?.scrollTop ?? 0;
   resetEditor();
   app.innerHTML = content[view]();
+  const schedule=app.querySelector('#schedule');
+  if(schedule) mountSchedule(schedule,snapshot,current,api,flash,refresh,e);
   const editor=app.querySelector('#editor');
   if (editor) mount(editor,view,snapshot,current,api,flash);
   if (app.querySelector('#table')) app.querySelector('#table').scrollTop = scroll;
@@ -581,6 +592,7 @@ async function submit(form, test = false) {
 async function act(action, id, button) {
   const mirror = snapshot.mirrors.find((item) => item.id === id);
   switch (action) {
+    case 'save-schedule': app.querySelector('#save-schedule')?.click();return;
     case 'review': app.querySelector('#submit')?.click();return;
     case 'storage-pick':
       storageId=id;
@@ -685,6 +697,7 @@ app.addEventListener('input', (event) => {
 });
 
 window.addEventListener('hashchange', () => {
+  if (route().view==='schedule') window.scrollTo(0,0);
   if (route().view === 'detail') selectedMirror = route().id;
   if (route().view !== 'mirrors' && app.querySelector('.commands')) filters.mirrors.search = '';
   offset = 0;
@@ -708,6 +721,7 @@ document.addEventListener('keydown', event => {
     else if (view !== 'mirrors') location.hash = view === 'edit' ? '#detail/'+id : '#mirrors';
     return;
   }
+  if (key === '/' && view === 'schedule') {event.preventDefault();app.querySelector('#find-schedule')?.focus();return;}
   if (key === '/' && query && event.target !== query) { event.preventDefault(); query.focus(); return; }
   const rows = [...app.querySelectorAll('[data-pick]')];
   if (rows.length && ['ArrowUp','ArrowDown'].includes(key)) {
@@ -732,14 +746,16 @@ let polling = false;
 setInterval(async () => {
   if (polling || (!snapshot.admin && !snapshot.demo) || document.hidden || pending) return;
   const view = route().view;
+  if (app.dataset.view!==view) return;
   const dashboard = ['mirrors','storage'].includes(view);
   const elapsedSincePoll = performance.now() - lastRefresh;
   if (offline && elapsedSincePoll < 5000) return;
-  if (!offline && !snapshot.mirrors.some(active) && !(dashboard && elapsedSincePoll > 60000)) return;
+  const watch = ['schedule','mirrors','detail','activity','storage'].includes(view);
+  if (!offline && !snapshot.mirrors.some(active) && !(watch && elapsedSincePoll > (snapshot.automation?.enabled?10000:60000))) return;
   if (document.querySelector('dialog[open],#menu:not([hidden])')) return;
   polling = true;
   const redraw = dashboard || ['detail','activity'].includes(view);
-  const version = ++loadVersion;
+  const version = redraw ? ++loadVersion : loadVersion;
   try {
     if (redraw) {
       await refresh(version);
@@ -749,6 +765,8 @@ setInterval(async () => {
       if (version !== loadVersion) return;
       offline = false;
       snapshot = next;
+      lastRefresh=performance.now();
+      app.querySelector('#schedule')?.update(next);
       updateActivity(next.mirrors);
     }
   } catch {
