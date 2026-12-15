@@ -403,6 +403,23 @@ try {
     await api('/destination/test', 'POST', { url: base, token });
     assert.equal((await api('/state')).destination, null);
     assert.equal((await api('/destination', 'POST', { url: base, token })).account, 'mirror-user');
+    const snapshot = await fetch(webUrl+'/api/v1/status', {headers:{Origin:'https://dashboard.example'}});
+    assert.equal(snapshot.headers.get('access-control-allow-origin'), '*');
+    for (const path of ['/state','/storage','/runs']) {
+      const restricted = await fetch(webUrl+'/api'+path);
+      assert.equal(restricted.status,401);
+      assert.equal(restricted.headers.get('access-control-allow-origin'),null);
+    }
+    assert.equal((await fetch(webUrl+'/api/sync',{method:'POST',headers:{Origin:webUrl}})).status,401);
+    assert.equal(snapshot.status,200);
+    const value = await snapshot.json();
+    assert.equal(value.version,'1.0');
+    assert.equal(value.status,'disabled');
+    assert.ok(!JSON.stringify(value).includes(token));
+    assert.ok(!JSON.stringify(value).includes(base));
+    assert.equal(value.gitlab_connected,true);
+    assert.ok(value.storage.total_bytes > 0);
+    console.log('Passed anonymous status polling and admin access isolation.');
     const db = new Database(join(webData, 'mirror.sqlite3'), { readonly: true });
     assert.notEqual(db.query('SELECT token FROM destination').get().token, token);
     db.close();

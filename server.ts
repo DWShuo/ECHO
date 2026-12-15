@@ -6,7 +6,7 @@ import { accessPolicy, allowDestination } from './src/access';
 import { demoState, simulateSync, demoInventory } from './src/demo';
 import { mkdir, statfs } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { GitLab, httpUrl, validateProjectPath, type GitLabDestination } from './src/gitlab';
+import { GitLabError, GitLab, httpUrl, validateProjectPath, type GitLabDestination } from './src/gitlab';
 import { cacheKey, RepositoryCache } from './src/cache';
 import { workerCount, WorkerPool } from './src/workers';
 import { rebuildMode, syncMirror } from './src/mirror';
@@ -132,6 +132,28 @@ function destination() {
   return configured;
 }
 
+// Probe independently of polling. Discard responses from a replaced destination.
+let probeVersion = 0;
+async function sampleHealth() {
+  const version = ++probeVersion;
+  if (!cache) return;
+  const disk = await statfs(cache.root).catch(() => null);
+  if (version !== probeVersion) return;
+  if (disk) state.status.filesystem(disk);
+  if (!state.publicDestination()) return;
+  try {
+    await new GitLab(destination()).account();
+    if (version === probeVersion) state.status.gitlab(null);
+  } catch (error) {
+    if (version !== probeVersion) return;
+    const auth = error instanceof GitLabError && [401,403].includes(error.status);
+    state.status.gitlab(auth ? 'authentication.failed' : 'gitlab.unavailable');
+  }
+}
+function monitor() {
+  void sampleHealth().catch(() => console.error('Status check failed.'));
+}
+
 function dispatchDue() {
   const capacity = workerCount() - busy.size;
   if (capacity <= 0) return;
@@ -202,6 +224,11 @@ function editorError(error:unknown) {
 async function api(request: Request, url: URL) {
   const { pathname: path, searchParams } = url;
   const { method } = request;
+  if (path === '/api/v1/status' && method === 'GET' && !demo) {
+    return Response.json(state.status.snapshot(), {
+      headers: { ...headers, 'Access-Control-Allow-Origin': '*' },
+    });
+  }
   if (admin) {
     if (method === 'POST' && path === '/api/session/logout') {
       return sessionResponse(admin.logout(request));
@@ -344,6 +371,8 @@ async function api(request: Request, url: URL) {
         throw new RequestError('This GitLab instance has mirror mappings. Remove the mappings before switching instances.', 409);
       }
       state.saveDestination({ url, token, account });
+      probeVersion++;
+      state.status.gitlab(null);
     }
     return json({ url, account });
   }
@@ -425,6 +454,8 @@ const server = Bun.serve({
   },
 });
 state.interruptRuns();
+monitor();
+setInterval(monitor, 60_000).unref();
 dispatchDue();
 setInterval(dispatchDue, 5000).unref();
 console.log(`ECHO is listening at ${server.url.origin}`);

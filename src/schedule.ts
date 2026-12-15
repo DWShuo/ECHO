@@ -135,6 +135,7 @@ export function scheduleStore(db: Database) {
       const interval = (task.minutes ?? rule.minutes) * minute;
       const due = task.attempt ? now + interval : task.due + (Math.floor((now - task.due) / interval) + 1) * interval;
       db.run('UPDATE schedules SET due=?,attempt=0 WHERE mirror=?', [due, task.mirror]);
+      if (!success && task.attempt > 0) return 'exhausted';
     },
   };
 }

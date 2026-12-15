@@ -114,6 +114,18 @@ Open **Storage → Overview** to find the largest local copies. Select a reposit
 
 [Mobile overview](docs/echo-storage-mobile.png) · [Trends](docs/echo-trends.png) · [Mobile trends](docs/echo-trends-mobile.png) · [Upgrade notes and benchmark results](docs/storage-upgrade.md)
 
+## Read-only status API
+
+Anyone who can reach ECHO can read this endpoint without a token or login, including from another website. It reports sync counts, disk usage, GitLab connectivity and active alerts. Mirror alerts include the GitLab project path. Admin operations still require sign-in.
+
+Poll every 30 seconds using the same origin as the ECHO web interface.
+
+```sh
+curl -fsS "$ECHO_ORIGIN/api/v1/status"
+```
+
+The [status API reference](docs/milestone-6.md) covers the response, alert codes and how retries count toward the success rate. No additional port or container is required.
+
 ## Troubleshooting
 
 | Symptom | What to check |
