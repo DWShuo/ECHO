@@ -2,9 +2,13 @@
 
 ECHO is a self-hosted Git mirroring tool that copies public repositories from GitHub, GitLab, Forgejo, Gitea and other HTTP(S) Git hosts into your own GitLab instance. Mirror an entire repository, follow its default branch or sync just the branches you need.
 
-Mirror a library from GitHub to GitLab, then use **Sync all** to refresh it alongside your other dependencies. Schedule automatic GitLab mirror updates from the web console or sync branches and tags on demand from the console or CLI. The dashboard shows 24 hours of sync history so you can spot failures, inspect the logs and retry.
+Schedule automatic updates from the web console or sync on demand from the console or CLI. ECHO skips the Git object transfer when the source and destination already match. You can limit how much disk space ECHO keeps for local copies.
 
-![ECHO dashboard showing six demo mirrors, their 24-hour sync history, and a successful GitHub-to-GitLab sync](docs/echo-dashboard.png)
+[Quick start](#quick-start-with-docker-compose) · [Branch selection](#choose-what-to-mirror) · [Scheduling](#schedule-automatic-syncs) · [Storage](#see-what-is-using-disk-space) · [Status API](#read-only-status-api)
+
+![Mirrors dashboard showing five synced repositories, one failed push, 24 hours of history and the next scheduled sync](docs/echo-dashboard.png)
+
+The screenshots use sample data. [View the mobile dashboard](docs/echo-dashboard-mobile.png) or [try the local demo](#local-demo).
 
 ## Quick start with Docker Compose
 
@@ -24,7 +28,7 @@ Create `.env` beside `docker-compose.yaml` and set `ECHO_ORIGIN` to the URL you�
 ECHO_ORIGIN=http://192.168.1.10:4321
 ```
 
-If you use an HTTPS reverse proxy, set `ECHO_ORIGIN` to the console URL, such as `https://echo.example.com`. Forward requests to port `4321` and preserve the Host, Origin and Authorization headers.
+If you use an HTTPS reverse proxy, set `ECHO_ORIGIN` to the console URL, such as `https://echo.example.com`. Forward requests to port `4321` and preserve the Host and Origin headers.
 
 #### Where does the GitLab URL go?
 
@@ -49,18 +53,24 @@ Once the `echo` service is healthy, open the URL you set in `ECHO_ORIGIN`. Enter
 1. In GitLab, choose an existing group, subgroup or personal namespace for your mirrors. For example, create a group named `upstream` or use your GitLab username.
 2. Create a personal access token with the `api` and `write_repository` scopes. The account needs permission to create and push projects in that namespace.
 3. In ECHO, open **Destination**. Enter your **GitLab instance URL** and **Personal access token**, then select **Connect GitLab**.
-4. Check that **Connected as** shows the expected account.
+4. Under **Connection status**, check that the status is **Connected** and **Account** shows the expected GitLab user. Under **Mirror defaults**, choose a default namespace and select **Save defaults**.
+
+[View the connected Destination screen and mirror defaults](docs/echo-destination.png)
 
 ### Create your first mirror
 
 1. Select **Add mirror** and paste the public clone URL, for example `https://github.com/octocat/Hello-World.git`. ECHO lists branches and counts tags without cloning the repository.
 2. Choose a GitLab namespace. ECHO fills in the project name from the URL. For example, selecting the `upstream` group gives you `upstream/Hello-World`. You can type a different name or select **Auto** to restore the suggestion.
-3. Choose the branches, tags and visibility below. Select **Create and sync**, review the summary and confirm. ECHO creates the project for you. Choose an unused path so the mirror has a dedicated project.
+3. Choose the [branches, tags and visibility](#choose-what-to-mirror). Select **Create and sync**, review the summary and confirm. ECHO creates the project for you. Choose an unused path so the mirror has a dedicated project.
 4. Once the mirror shows **Synced**, open the GitLab project from the inspector and check the default branch and latest commit.
 
 Keep the generated project description intact. ECHO uses it to verify the source on later runs. Issues, merge requests and Git LFS objects stay outside the mirror.
 
 ### Choose what to mirror
+
+In this example, ECHO will copy `main` and `develop` into the private GitLab project `upstream/beacon`. The other branches and all tags stay on the source.
+
+![Add mirror with two branches selected, main as the GitLab default, tags off and private visibility](docs/echo-add.png)
 
 | Setting | Behavior |
 | --- | --- |
@@ -76,7 +86,7 @@ Save your preferred namespace, automatic naming, branch mode, tags and visibilit
 
 ### Change an existing mirror
 
-Open the inspector and select **Edit mirror → Review changes**. Excluded branches and tags stay in GitLab by default. To remove the listed copies, enable removal and type the exact project path. ECHO checks each previously synced commit or tag ID before deletion. If GitLab changed one, review the settings again. A new project path leaves the old project intact. Visibility changes affect the entire project, including any retained history.
+Open the inspector, select **Edit mirror**, adjust the settings and select [**Review changes**](docs/echo-edit.png). Excluded branches and tags stay in GitLab by default. To remove the listed copies, enable removal and type the exact project path. ECHO checks each previously synced commit or tag ID before deletion. If GitLab changed one, review the settings again. A new project path leaves the old project intact. Visibility changes affect the entire project, including any retained history.
 
 **A mirror can overwrite history.** Source updates can force-update tracked references. Removing a tracked source branch in **All branches** mode or deleting a tracked tag with tags enabled can also remove its GitLab copy. GitLab protection rules may block updates. Keep independent backups.
 
@@ -85,12 +95,14 @@ Existing installations keep their original full-sync behavior until you apply se
 ## Everyday use
 
 - Select **Sync** for one mirror or **Sync all** for the whole list. **Synced** describes the last run.
-- Select a mirror and press Enter to inspect a run. **Activity** shows runs across projects. Press F1 for keyboard shortcuts.
+- Select a mirror and press Enter to open the [mirror inspector](docs/echo-inspector.png). Choose a run to see which step failed. [**Activity**](docs/echo-activity.png) shows runs across projects. Press F1 on the Mirrors screen for keyboard shortcuts.
 - **Edit mirror** can change the destination and queue a sync. **Remove mirror** stops tracking the mirror. Both actions keep the previous GitLab project.
 
 ### Schedule automatic syncs
 
-Automation starts **off**, including after an upgrade. To turn it on, open **Schedule**, enable **Automatic sync**, choose an interval and select **Save schedule**. The web server runs the scheduler even with the browser closed. It shares ECHO’s SQLite database and worker pool. The CLI remains on demand.
+Automation starts **off** on new installations and when upgrading from a version without scheduling. Later upgrades preserve saved schedules. To turn it on, open **Schedule**, enable **Automatic sync**, choose an interval and select **Save schedule**. The web server runs the scheduler even with the browser closed. It shares ECHO’s SQLite database and worker pool. The CLI remains on demand.
+
+![Schedule with a six-hour default, an hourly override for relay and a manual-only schedule for core](docs/echo-schedule.png)
 
 - The default is **every 6 hours**. Choose 15 minutes, hourly, every 6 hours, daily, weekly or a custom interval from 1 to 43,200 whole minutes. Daily and weekly mean 24 and 168 elapsed hours. The console displays deadlines in your browser’s time zone.
 - Each new mirror inherits the global schedule. Under **Mirror schedules**, find a project and select **Edit**. Set a different interval or **Manual only** and save. You can also open its schedule from the inspector. Manual only still permits **Sync** and **Sync all**.
@@ -118,9 +130,10 @@ Open **Storage → Overview** to find the largest local copies. Select a reposit
 
 Anyone who can reach ECHO can read this endpoint without a token or login, including from another website. It reports sync counts, disk usage, GitLab connectivity and active alerts. Mirror alerts include the GitLab project path. Admin operations still require sign-in.
 
-Poll every 30 seconds using the same origin as the ECHO web interface.
+Poll `GET /api/v1/status` every 30 seconds. Replace the example URL with the address you use to open ECHO. Compose reads `.env` automatically, but a separate shell running curl needs its own value.
 
 ```sh
+ECHO_ORIGIN=http://192.168.1.10:4321
 curl -fsS "$ECHO_ORIGIN/api/v1/status"
 ```
 
@@ -130,7 +143,7 @@ The [status API reference](docs/milestone-6.md) covers the response, alert codes
 
 | Symptom | What to check |
 | --- | --- |
-| ECHO fails to start | Run `docker compose logs --tail=50 echo`. If port 4321 is busy, change `ECHO_PORT` and update the browser URL. |
+| ECHO fails to start | Run `docker compose logs --tail=50 echo`. If port 4321 is busy, change `ECHO_PORT` and update the port in `ECHO_ORIGIN` and your browser URL. |
 | The console returns 403 | Match `ECHO_ORIGIN` to the browser’s scheme, hostname and port. For HTTP, use loopback or a private IPv4 address. |
 | ECHO requests HTTPS for GitLab | Use the HTTPS base URL or check that `ECHO_HTTP_GITLAB` matches the HTTP base URL in **Destination**. |
 | GitLab connection fails | Check the instance URL, token expiration and scopes. Use **Destination → Test connection** for a saved connection. |
@@ -172,7 +185,7 @@ To roll back, set `ECHO_IMAGE` to a compatible image tagged with a previous comm
 
 ### Change or recover the admin password
 
-- Under **Admin → Change password**, enter your current password, then enter the new one twice. Saving signs out other sessions. Use **Admin → Sign out** to end your own session.
+- Under [**Admin → Change password**](docs/echo-admin.png), enter your current password, then enter the new one twice. Saving signs out other sessions. Use **Admin → Sign out** to end your own session.
 - ECHO stores new passwords as salted Argon2id hashes in `/data/admin.password`. Keep the same host directory mounted at `/data` on updates. Replacing the container ends browser sessions, but your password stays the same. Sign in again after a restart or after 12 hours.
 - Existing installations retain their previously generated password. If you still use the original generated password, retrieve it privately with `docker compose exec echo cat /data/admin.password` and change it in Admin. After a change that file contains a hash and cannot be used to look up the password.
 - If you lose the password, restrict network access to your own workstation, stop the service, move only `admin.password` to a secure backup location, then start ECHO and complete setup again. Leave `token.key` and the database in place. Avoid reverting to builds that only understand plaintext passwords.
@@ -299,7 +312,7 @@ The third argument is the directory for disposable Git data. The result includes
 
 ## Local demo
 
-Run `bun run server.ts --demo` and open http://localhost:4367. The DEMO badge identifies a separate in-memory database with six sample mirrors. Retry, Sync all, and newly added mirrors simulate the sync stages locally. Restart the demo to restore the original data. The regular server uses port 4321.
+Run `bun run server.ts --demo` and open http://localhost:4367. The DEMO badge identifies a separate in-memory database with six sample mirrors. Retry, Sync all, and newly added mirrors simulate the sync stages locally. Restart the demo to restore the original data. The regular server uses port 4321. The demo uses a simulated GitLab destination and omits the public status API.
 
 ## License
 
